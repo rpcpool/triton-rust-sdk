@@ -7,7 +7,7 @@ pub mod config;
 pub mod error;
 pub mod nonblocking;
 
-pub use config::AccountSyncConfig;
+pub use config::{AccountSyncConfig, GpaConfig};
 pub use error::{AccountSyncError, ConfigError};
 pub use nonblocking::rpc_client::{Configured, Plain, RpcClient};
 pub use solana_account::Account;

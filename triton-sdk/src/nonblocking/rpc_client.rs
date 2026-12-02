@@ -1,11 +1,13 @@
 use std::{ops::Deref, sync::Arc, time::Duration};
 
 use solana_account::Account;
+use solana_account_decoder_client_types::UiAccount;
 use solana_client::nonblocking::rpc_client::RpcClient as SolanaRpcClient;
 use solana_commitment_config::CommitmentConfig;
 use solana_pubkey::Pubkey;
 use solana_rpc_client_api::{
     client_error::Result as ClientResult,
+    config::RpcProgramAccountsConfig,
     request::RpcError,
     response::{Response, RpcResponseContext, RpcResult},
 };
@@ -225,6 +227,23 @@ impl RpcClient<Configured> {
                 response
             }
         }
+    }
+
+    pub async fn get_program_accounts(
+        &self,
+        pubkey: &Pubkey,
+    ) -> ClientResult<Vec<(Pubkey, Account)>> {
+        self.inner.get_program_accounts(pubkey).await
+    }
+
+    pub async fn get_program_ui_accounts_with_config(
+        &self,
+        pubkey: &Pubkey,
+        config: RpcProgramAccountsConfig,
+    ) -> ClientResult<Vec<(Pubkey, UiAccount)>> {
+        self.inner
+            .get_program_ui_accounts_with_config(pubkey, config)
+            .await
     }
 }
 

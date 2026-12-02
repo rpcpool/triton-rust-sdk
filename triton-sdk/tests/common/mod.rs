@@ -1,0 +1,337 @@
+//! Setup for the gPA tests: a real account-sync server and a real mainnet RPC endpoint.
+//! Missing endpoints fail the tests. Error text never shows the RPC URL, which can hold a token.
+
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use serde_json::Value;
+use solana_account_decoder_client_types::UiAccount;
+use solana_client::{
+    client_error::Result as SenderResult,
+    nonblocking::rpc_client::RpcClient as SolanaRpcClient,
+    rpc_client::RpcClientConfig,
+    rpc_config::RpcProgramAccountsConfig,
+    rpc_request::RpcRequest,
+    rpc_sender::{RpcSender, RpcTransportStats},
+};
+use triton_sdk::{
+    AccountSyncConfig, ClientError, CommitmentConfig, Configured, GpaConfig, Pubkey, RpcClient,
+};
+
+const DEFAULT_ACCOUNT_SYNC_URL: &str = "http://127.0.0.1:11000";
+const ORACLE_TRIES: usize = 5;
+const MIN_SLOT_MARGIN: u64 = 100;
+const STREAM_SETTLE: Duration = Duration::from_secs(2);
+pub const DEFAULT_TTL: Duration = Duration::from_secs(60);
+// Shapes 03 and 13: these programs have 0 accounts on mainnet today.
+const EMPTY_ON_MAINNET: [&str; 2] = ["03_", "13_"];
+
+pub type Accounts = Vec<(Pubkey, UiAccount)>;
+
+pub struct Shape {
+    pub name: String,
+    pub program: Pubkey,
+    pub config: RpcProgramAccountsConfig,
+}
+
+/// Returns the 20 baseline call shapes from `tests/fixtures/gpa_baseline.json`.
+pub fn shapes() -> Vec<Shape> {
+    let raw: Vec<Value> =
+        serde_json::from_str(include_str!("../fixtures/gpa_baseline.json")).unwrap();
+    raw.into_iter()
+        .map(|shape| Shape {
+            name: shape["name"].as_str().unwrap().to_string(),
+            program: shape["program"].as_str().unwrap().parse().unwrap(),
+            config: serde_json::from_value(shape["config"].clone()).unwrap(),
+        })
+        .collect()
+}
+
+/// Returns the baseline shape whose name starts with `prefix`, such as `"05_"`.
+pub fn shape(prefix: &str) -> Shape {
+    shapes()
+        .into_iter()
+        .find(|shape| shape.name.starts_with(prefix))
+        .unwrap()
+}
+
+pub struct Env {
+    rpc_url: String,
+    account_sync_url: String,
+    direct: SolanaRpcClient,
+}
+
+impl Env {
+    /// Reads `RPC_URL` and `ACCOUNT_SYNC_URL` and checks that both endpoints answer.
+    ///
+    /// # Panics
+    /// When `RPC_URL` is missing, or when either endpoint does not answer.
+    pub async fn load() -> Self {
+        let rpc_url = non_empty_var("RPC_URL")
+            .expect("RPC_URL must be set to a mainnet JSON-RPC endpoint for the gPA tests");
+        let account_sync_url =
+            non_empty_var("ACCOUNT_SYNC_URL").unwrap_or(DEFAULT_ACCOUNT_SYNC_URL.into());
+        check_account_sync(&account_sync_url).await;
+        let direct = SolanaRpcClient::new(rpc_url.clone());
+        if direct.get_slot().await.is_err() {
+            panic!("RPC endpoint in RPC_URL should answer getSlot");
+        }
+        Self {
+            rpc_url,
+            account_sync_url,
+            direct,
+        }
+    }
+
+    /// Turns a client error into text without the RPC URL.
+    pub fn redact(&self, error: ClientError) -> String {
+        error.to_string().replace(&self.rpc_url, "<RPC_URL>")
+    }
+
+    /// Unwraps a client result; the panic text has the RPC URL removed.
+    pub fn ok<T>(&self, result: Result<T, ClientError>) -> T {
+        result.unwrap_or_else(|error| panic!("{}", self.redact(error)))
+    }
+
+    /// Sets a live `minContextSlot` when the shape has one, a little below the RPC slot.
+    pub async fn live_config(
+        &self,
+        config: &RpcProgramAccountsConfig,
+    ) -> Result<RpcProgramAccountsConfig, String> {
+        let mut config = config.clone();
+        if config.account_config.min_context_slot.is_some() {
+            let commitment = config
+                .account_config
+                .commitment
+                .unwrap_or(CommitmentConfig::finalized());
+            let slot = self.slot(commitment).await?;
+            config.account_config.min_context_slot = Some(slot.saturating_sub(MIN_SLOT_MARGIN));
+        }
+        Ok(config)
+    }
+
+    pub async fn slot(&self, commitment: CommitmentConfig) -> Result<u64, String> {
+        self.direct
+            .get_slot_with_commitment(commitment)
+            .await
+            .map_err(|error| self.redact(error))
+    }
+
+    async fn rpc_gpa(
+        &self,
+        shape: &Shape,
+        config: &RpcProgramAccountsConfig,
+    ) -> Result<Accounts, String> {
+        self.direct
+            .get_program_ui_accounts_with_config(&shape.program, config.clone())
+            .await
+            .map_err(|error| self.redact(error))
+    }
+}
+
+fn non_empty_var(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+}
+
+async fn check_account_sync(endpoint: &str) {
+    let url = url::Url::parse(endpoint)
+        .expect("ACCOUNT_SYNC_URL must start with http:// or https:// for the gPA tests");
+    let host = url.host_str().unwrap_or_default();
+    let port = url.port_or_known_default().unwrap_or_default();
+    let shown = format!("{}://{host}:{port}", url.scheme());
+    let connect = tokio::net::TcpStream::connect((host, port));
+    if !matches!(
+        tokio::time::timeout(Duration::from_secs(3), connect).await,
+        Ok(Ok(_))
+    ) {
+        panic!("account-sync server should be running at {shown} (set ACCOUNT_SYNC_URL)");
+    }
+}
+
+/// A configured SDK client whose RPC getProgramAccounts calls are counted.
+pub struct Sdk {
+    pub client: RpcClient<Configured>,
+    gpa_calls: Arc<AtomicUsize>,
+}
+
+impl Sdk {
+    pub fn new(env: &Env, ttl: Duration) -> Self {
+        let gpa_calls = Arc::new(AtomicUsize::new(0));
+        let sender = CountingSender {
+            inner: SolanaRpcClient::new(env.rpc_url.clone()),
+            url: env.rpc_url.clone(),
+            gpa_calls: gpa_calls.clone(),
+        };
+        let inner = SolanaRpcClient::new_sender(
+            sender,
+            RpcClientConfig::with_commitment(CommitmentConfig::finalized()),
+        );
+        let client = RpcClient::from_inner(inner)
+            .with_account_sync(AccountSyncConfig {
+                endpoint: env.account_sync_url.clone(),
+                gpa: Some(GpaConfig { ttl }),
+                ..Default::default()
+            })
+            .unwrap_or_else(|error| panic!("account-sync config should be valid: {error}"));
+        Self { client, gpa_calls }
+    }
+
+    /// Closes the client. The panic uses the error's fixed text, which holds no endpoint.
+    pub async fn close(&self) {
+        if let Err(error) = self.client.close().await {
+            panic!("closing the SDK client failed: {error}");
+        }
+    }
+
+    pub fn gpa_calls(&self) -> usize {
+        self.gpa_calls.load(Ordering::SeqCst)
+    }
+
+    pub async fn gpa(
+        &self,
+        shape: &Shape,
+        config: &RpcProgramAccountsConfig,
+    ) -> Result<Accounts, ClientError> {
+        self.client
+            .get_program_ui_accounts_with_config(&shape.program, config.clone())
+            .await
+    }
+}
+
+struct CountingSender {
+    inner: SolanaRpcClient,
+    url: String,
+    gpa_calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl RpcSender for CountingSender {
+    async fn send(&self, request: RpcRequest, params: Value) -> SenderResult<Value> {
+        if request == RpcRequest::GetProgramAccounts {
+            self.gpa_calls.fetch_add(1, Ordering::SeqCst);
+        }
+        self.inner.send(request, params).await
+    }
+
+    fn get_transport_stats(&self) -> RpcTransportStats {
+        RpcTransportStats::default()
+    }
+
+    fn url(&self) -> String {
+        self.url.clone()
+    }
+}
+
+/// Loads the shape once, waits for the stream, then checks the cache against RPC.
+///
+/// # Errors
+/// Text naming the RPC call count when it is not 1, and any difference from RPC.
+pub async fn check_shape(env: &Env, sdk: &Sdk, shape: &Shape) -> Result<(), String> {
+    let config = env.live_config(&shape.config).await?;
+    sdk.gpa(shape, &config)
+        .await
+        .map_err(|error| env.redact(error))?;
+    tokio::time::sleep(STREAM_SETTLE).await;
+    let compared = compare_with_rpc(env, sdk, shape)
+        .await
+        .and_then(|count| check_count(shape, count));
+    match (compared, sdk.gpa_calls()) {
+        (Ok(()), 1) => Ok(()),
+        (compared, calls) => Err(format!(
+            "RPC getProgramAccounts calls: {calls} (want 1); RPC match: {}",
+            compared.err().unwrap_or("ok".into())
+        )),
+    }
+}
+
+/// Reads RPC, then the SDK, then RPC again, and retries a few times on a difference.
+///
+/// The SDK must hold every key both RPC reads hold and no key neither holds. An account
+/// must equal RPC only when both RPC reads agree on it; one that changed in between is skipped.
+/// Returns the account count of the matching RPC read.
+async fn compare_with_rpc(env: &Env, sdk: &Sdk, shape: &Shape) -> Result<usize, String> {
+    let mut last = String::new();
+    for _ in 0..ORACLE_TRIES {
+        let config = env.live_config(&shape.config).await?;
+        let before = env.rpc_gpa(shape, &config).await?;
+        let got = sdk
+            .gpa(shape, &config)
+            .await
+            .map_err(|error| env.redact(error))?;
+        let after = env.rpc_gpa(shape, &config).await?;
+        match compare(&got, &before, &after) {
+            Ok(()) => return Ok(after.len()),
+            Err(reason) => last = reason,
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    Err(format!("differs after {ORACLE_TRIES} tries: {last}"))
+}
+
+fn check_count(shape: &Shape, count: usize) -> Result<(), String> {
+    println!("{}: {count} accounts", shape.name);
+    let allowed = EMPTY_ON_MAINNET
+        .iter()
+        .any(|prefix| shape.name.starts_with(prefix));
+    if count == 0 && !allowed {
+        return Err("RPC returned no accounts; pick values that match real accounts".into());
+    }
+    Ok(())
+}
+
+fn compare(got: &Accounts, before: &Accounts, after: &Accounts) -> Result<(), String> {
+    let got_map = by_key(got);
+    if got_map.len() != got.len() {
+        return Err("SDK returned a pubkey twice".into());
+    }
+    let (before, after) = (by_key(before), by_key(after));
+    if let Some(key) = before
+        .keys()
+        .find(|key| after.contains_key(*key) && !got_map.contains_key(*key))
+    {
+        return Err(format!("SDK is missing {key}"));
+    }
+    got_map
+        .iter()
+        .try_for_each(|(key, account)| check_account(key, account, before.get(key), after.get(key)))
+}
+
+fn check_account(
+    key: &Pubkey,
+    account: &Value,
+    before: Option<&Value>,
+    after: Option<&Value>,
+) -> Result<(), String> {
+    if before.is_none() && after.is_none() {
+        return Err(format!("SDK has extra account {key}"));
+    }
+    if before.is_some() && before == after && before != Some(account) {
+        return Err(format!("SDK account {key} differs from RPC"));
+    }
+    Ok(())
+}
+
+fn by_key(accounts: &Accounts) -> HashMap<Pubkey, Value> {
+    accounts
+        .iter()
+        .map(|(key, account)| (*key, comparable(account)))
+        .collect()
+}
+
+// Binary data is compared decoded, because two zstd encoders can give different bytes.
+fn comparable(account: &UiAccount) -> Value {
+    let mut value = serde_json::to_value(account).unwrap();
+    if let Some(bytes) = account.data.decode() {
+        value["data"] = Value::from(bytes);
+    }
+    value
+}

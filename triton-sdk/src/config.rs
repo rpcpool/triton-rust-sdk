@@ -22,6 +22,23 @@ pub struct AccountSyncConfig {
     pub keepalive_interval: Duration,
     pub keepalive_timeout: Duration,
     pub keepalive_while_idle: bool,
+    /// Serves getProgramAccounts from a local cache when set. `None` sends it to RPC.
+    pub gpa: Option<GpaConfig>,
+}
+
+/// getProgramAccounts cache settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpaConfig {
+    /// How long a cached program query lives before it is loaded again from RPC.
+    pub ttl: Duration,
+}
+
+impl Default for GpaConfig {
+    fn default() -> Self {
+        Self {
+            ttl: Duration::from_secs(60),
+        }
+    }
 }
 
 impl Default for AccountSyncConfig {
@@ -42,6 +59,7 @@ impl Default for AccountSyncConfig {
             keepalive_interval: Duration::from_secs(10),
             keepalive_timeout: Duration::from_secs(10),
             keepalive_while_idle: true,
+            gpa: None,
         }
     }
 }
@@ -75,6 +93,9 @@ impl AccountSyncConfig {
         }
         if self.max_decoded_message_size == 0 {
             return Err(ConfigError::Zero("max_decoded_message_size"));
+        }
+        if self.gpa.as_ref().is_some_and(|gpa| gpa.ttl.is_zero()) {
+            return Err(ConfigError::Zero("gpa.ttl"));
         }
         Ok(())
     }
@@ -126,6 +147,25 @@ mod tests {
         assert!(matches!(
             config.validate(),
             Err(ConfigError::Zero("max_decoded_message_size"))
+        ));
+    }
+
+    #[test]
+    fn gpa_cache_is_off_by_default_and_rejects_zero_ttl() {
+        let mut config = AccountSyncConfig {
+            endpoint: "http://example.com".into(),
+            ..Default::default()
+        };
+        assert!(config.gpa.is_none());
+        assert_eq!(GpaConfig::default().ttl, Duration::from_secs(60));
+        config.gpa = Some(GpaConfig::default());
+        assert!(config.validate().is_ok());
+        config.gpa = Some(GpaConfig {
+            ttl: Duration::ZERO,
+        });
+        assert!(matches!(
+            config.validate(),
+            Err(ConfigError::Zero("gpa.ttl"))
         ));
     }
 }

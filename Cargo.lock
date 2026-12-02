@@ -5662,8 +5662,11 @@ dependencies = [
 name = "triton-sdk"
 version = "0.1.2"
 dependencies = [
+ "async-trait",
+ "serde_json",
  "sha2 0.10.9",
  "solana-account",
+ "solana-account-decoder-client-types",
  "solana-client",
  "solana-commitment-config",
  "solana-pubkey 4.4.0",

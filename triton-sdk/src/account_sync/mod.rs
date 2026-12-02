@@ -1,5 +1,6 @@
 pub(crate) mod cache;
 pub(crate) mod endpoint;
+pub(crate) mod gpa;
 pub(crate) mod lane;
 pub(crate) mod runtime;
 mod transport;
