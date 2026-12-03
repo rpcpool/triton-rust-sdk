@@ -405,7 +405,8 @@ mod tests {
     #[tokio::test]
     async fn waits_for_session_and_reconnect_drops_entries() {
         let mut lane = lane();
-        let key = gpa_key(Pubkey::new_unique());
+        let program = Pubkey::new_unique();
+        let key = gpa_key(program);
         let (reply, mut response) = oneshot::channel();
         lane.handle(GpaCommand::Read {
             key: key.clone(),
@@ -421,8 +422,18 @@ mod tests {
         assert!(lane.entries.is_empty());
         assert!(lane.desired.borrow().owners.is_empty());
         lane.set_session(2);
+        assert!(matches!(
+            read(&mut lane, &key),
+            GpaReply::Load { session: 2 }
+        ));
+        // `load` and the stream update below carry the old session 1.
         load(&mut lane, &key, Vec::new(), 5);
-        assert!(lane.entries.is_empty());
+        let stale = Pubkey::new_unique();
+        lane.handle(GpaCommand::Stream {
+            session: 1,
+            account: update(stale, program_account(program, 7), 6),
+        });
+        assert!(lane.entries[&key].accounts.get(&stale).is_none());
         assert!(matches!(
             read(&mut lane, &key),
             GpaReply::Load { session: 2 }

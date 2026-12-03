@@ -418,9 +418,16 @@ mod tests {
             data: vec![0, 7],
             ..account
         };
-        for account in [wrong_data, wrong_owner, empty, short] {
+        for account in [wrong_data, wrong_owner, empty] {
             assert!(!key.matches(&account));
         }
+        // No dataSize here, so only the memcmp bounds check rejects the short data.
+        let memcmp_only = GpaKey::new(
+            program,
+            &[RpcFilterType::Memcmp(Memcmp::new_raw_bytes(1, vec![7, 8]))],
+        )
+        .unwrap();
+        assert!(!memcmp_only.matches(&short));
     }
 
     #[test]

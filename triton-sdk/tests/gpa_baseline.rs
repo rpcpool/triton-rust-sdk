@@ -6,6 +6,7 @@ mod common;
 use std::time::Duration;
 
 use common::{DEFAULT_TTL, Env, Sdk};
+use solana_account_decoder_client_types::UiAccountEncoding;
 use solana_client::{
     client_error::ClientErrorKind,
     rpc_custom_error::JSON_RPC_SERVER_ERROR_MIN_CONTEXT_SLOT_NOT_REACHED,
@@ -33,6 +34,25 @@ async fn baseline_shapes_are_served_from_cache_and_match_rpc() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+#[tokio::test]
+async fn sliced_load_serves_the_full_query_without_rpc() {
+    let env = Env::load().await;
+    let sliced = common::shape("04_");
+    let mut full = common::shape("04_");
+    full.config.account_config.data_slice = None;
+    assert_eq!(
+        full.config.account_config.encoding,
+        Some(UiAccountEncoding::Base64)
+    );
+    let sdk = Sdk::new(&env, DEFAULT_TTL);
+    env.ok(sdk.gpa(&sliced, &sliced.config).await);
+    if let Err(reason) = common::check_shape(&env, &sdk, &full).await {
+        panic!("full query after a sliced load: {reason}");
+    }
+    assert_eq!(sdk.gpa_calls(), 1);
+    sdk.close().await;
 }
 
 #[tokio::test]
