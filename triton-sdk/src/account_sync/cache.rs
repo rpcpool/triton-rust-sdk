@@ -3,25 +3,26 @@ use std::collections::HashMap;
 use solana_account::Account;
 use solana_pubkey::Pubkey;
 
+/// One cached value. The getProgramAccounts cache stores `Arc<Account>` so reads share data.
 #[derive(Clone, Debug)]
-pub(crate) struct CachedAccount {
-    pub account: Option<Account>,
+pub(crate) struct CachedAccount<A = Account> {
+    pub account: Option<A>,
     pub slot: u64,
     pub version: u64,
     pub stream: bool,
 }
 
 #[derive(Default)]
-pub(super) struct Cache {
-    entries: HashMap<Pubkey, CachedAccount>,
+pub(super) struct Cache<A = Account> {
+    entries: HashMap<Pubkey, CachedAccount<A>>,
 }
 
-impl Cache {
+impl<A> Cache<A> {
     pub fn remove(&mut self, key: &Pubkey) {
         self.entries.remove(key);
     }
 
-    pub fn get(&self, key: &Pubkey) -> Option<&CachedAccount> {
+    pub fn get(&self, key: &Pubkey) -> Option<&CachedAccount<A>> {
         self.entries.get(key)
     }
 
@@ -29,11 +30,15 @@ impl Cache {
         self.entries.keys()
     }
 
+    pub fn iter(&self) -> impl Iterator<Item = (&Pubkey, &CachedAccount<A>)> {
+        self.entries.iter()
+    }
+
     pub fn clear_entries(&mut self) {
         self.entries.clear();
     }
 
-    pub fn write(&mut self, key: Pubkey, entry: CachedAccount) -> bool {
+    pub fn write(&mut self, key: Pubkey, entry: CachedAccount<A>) -> bool {
         if self
             .entries
             .get(&key)
@@ -46,7 +51,7 @@ impl Cache {
     }
 }
 
-fn is_newer(new: &CachedAccount, old: &CachedAccount) -> bool {
+fn is_newer<A>(new: &CachedAccount<A>, old: &CachedAccount<A>) -> bool {
     if new.slot != old.slot {
         return new.slot > old.slot;
     }

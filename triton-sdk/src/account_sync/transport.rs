@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use solana_account::Account;
 use solana_commitment_config::{CommitmentConfig, CommitmentLevel};
@@ -11,10 +11,16 @@ use tokio_util::sync::CancellationToken;
 use tonic::transport::Channel;
 use yellowstone_account_sync_proto::{
     account_sync::yellowstone_account_sync_grpc_service_client::YellowstoneAccountSyncGrpcServiceClient,
-    geyser::{self, subscribe_update::UpdateOneof},
+    geyser::{
+        self, subscribe_request_filter_accounts_filter::Filter,
+        subscribe_request_filter_accounts_filter_memcmp::Data, subscribe_update::UpdateOneof,
+    },
 };
 
-use super::{endpoint::GrpcEndpoint, lane::Command};
+use super::{
+    endpoint::GrpcEndpoint,
+    gpa::{GpaFilter, GpaKey},
+};
 use crate::{config::AccountSyncConfig, error::AccountSyncError};
 
 pub(crate) struct StreamAccount {
@@ -24,11 +30,35 @@ pub(crate) struct StreamAccount {
     pub version: u64,
 }
 
-pub(super) async fn run(
+/// What the stream tells its lane. Session 0 means the stream ended.
+pub(crate) enum Event {
+    Session(u64),
+    Stream {
+        session: u64,
+        account: StreamAccount,
+    },
+    /// The stream ended because the server refused the request.
+    Refused,
+}
+
+/// What the stream subscribes to: account keys and program queries.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Desired {
+    pub keys: HashSet<Pubkey>,
+    pub owners: BTreeSet<GpaKey>,
+}
+
+impl Desired {
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty() && self.owners.is_empty()
+    }
+}
+
+pub(super) async fn run<C: From<Event>>(
     config: AccountSyncConfig,
     commitment: CommitmentConfig,
-    mut desired: watch::Receiver<HashSet<Pubkey>>,
-    commands: mpsc::Sender<Command>,
+    mut desired: watch::Receiver<Desired>,
+    commands: mpsc::Sender<C>,
     cancel: CancellationToken,
 ) {
     let mut delay = config.reconnect_min_delay;
@@ -50,7 +80,12 @@ pub(super) async fn run(
             _ = cancel.cancelled() => return,
             result = stream_once(&config, commitment, session, &mut desired, &commands, &cancel) => result,
         };
-        if commands.send(Command::Session(0)).await.is_err() {
+        let ended = if is_refused(&result) {
+            Event::Refused
+        } else {
+            Event::Session(0)
+        };
+        if commands.send(ended.into()).await.is_err() {
             return;
         }
         if started.elapsed() >= config.reconnect_max_delay {
@@ -68,12 +103,12 @@ pub(super) async fn run(
     }
 }
 
-async fn stream_once(
+async fn stream_once<C: From<Event>>(
     config: &AccountSyncConfig,
     commitment: CommitmentConfig,
     session: u64,
-    desired: &mut watch::Receiver<HashSet<Pubkey>>,
-    commands: &mpsc::Sender<Command>,
+    desired: &mut watch::Receiver<Desired>,
+    commands: &mpsc::Sender<C>,
     cancel: &CancellationToken,
 ) -> Result<(), AccountSyncError> {
     let parsed = GrpcEndpoint::parse(&config.endpoint)?;
@@ -108,7 +143,7 @@ async fn stream_once(
         result = client.subscribe(request) => result?,
     };
     commands
-        .send(Command::Session(session))
+        .send(Event::Session(session).into())
         .await
         .map_err(|_| AccountSyncError::ChannelClosed)?;
     let stream = response.into_inner();
@@ -118,12 +153,12 @@ async fn stream_once(
     }
 }
 
-async fn drive_stream(
+async fn drive_stream<C: From<Event>>(
     config: &AccountSyncConfig,
     commitment: CommitmentConfig,
     session: u64,
-    desired: &mut watch::Receiver<HashSet<Pubkey>>,
-    commands: &mpsc::Sender<Command>,
+    desired: &mut watch::Receiver<Desired>,
+    commands: &mpsc::Sender<C>,
     requests: &mpsc::Sender<geyser::SubscribeRequest>,
     mut stream: tonic::Streaming<geyser::SubscribeUpdate>,
 ) -> Result<(), AccountSyncError> {
@@ -145,7 +180,7 @@ async fn drive_stream(
             update = stream.message() => {
                 let Some(update) = update? else { return Err(tonic::Status::unavailable("account-sync stream ended").into()); };
                 if let Some(account) = decode_account(update) {
-                    commands.send(Command::Stream { session, account }).await.map_err(|_| AccountSyncError::ChannelClosed)?;
+                    commands.send(Event::Stream { session, account }.into()).await.map_err(|_| AccountSyncError::ChannelClosed)?;
                 }
             }
         }
@@ -154,16 +189,16 @@ async fn drive_stream(
 
 // Sends the full key set on the open stream. Returns false when the set is empty.
 async fn send_desired(
-    desired: &mut watch::Receiver<HashSet<Pubkey>>,
+    desired: &mut watch::Receiver<Desired>,
     commitment: CommitmentConfig,
     requests: &mpsc::Sender<geyser::SubscribeRequest>,
 ) -> Result<bool, AccountSyncError> {
     let request = {
-        let keys = desired.borrow_and_update();
-        if keys.is_empty() {
+        let wanted = desired.borrow_and_update();
+        if wanted.is_empty() {
             return Ok(false);
         }
-        make_request(&keys, commitment)
+        make_request(&wanted, commitment)
     };
     send(requests, request).await?;
     Ok(true)
@@ -186,19 +221,55 @@ fn make_ping(id: i32) -> geyser::SubscribeRequest {
     }
 }
 
-fn make_request(keys: &HashSet<Pubkey>, commitment: CommitmentConfig) -> geyser::SubscribeRequest {
+// An entry with no account and no owner matches every account, so empty key sets are left out.
+fn make_request(desired: &Desired, commitment: CommitmentConfig) -> geyser::SubscribeRequest {
     let mut request = geyser::SubscribeRequest::default();
-    let accounts = geyser::SubscribeRequestFilterAccounts {
-        account: keys.iter().map(ToString::to_string).collect(),
-        ..Default::default()
-    };
-    request.accounts.insert("accounts".into(), accounts);
+    if !desired.keys.is_empty() {
+        let accounts = geyser::SubscribeRequestFilterAccounts {
+            account: desired.keys.iter().map(ToString::to_string).collect(),
+            ..Default::default()
+        };
+        request.accounts.insert("accounts".into(), accounts);
+    }
+    for (index, owner) in desired.owners.iter().enumerate() {
+        request
+            .accounts
+            .insert(format!("gpa_{index}"), owner_entry(owner));
+    }
     request.commitment = Some(match commitment.commitment {
         CommitmentLevel::Processed => geyser::CommitmentLevel::Processed as i32,
         CommitmentLevel::Confirmed => geyser::CommitmentLevel::Confirmed as i32,
         CommitmentLevel::Finalized => geyser::CommitmentLevel::Finalized as i32,
     });
     request
+}
+
+fn owner_entry(key: &GpaKey) -> geyser::SubscribeRequestFilterAccounts {
+    geyser::SubscribeRequestFilterAccounts {
+        owner: vec![key.program.to_string()],
+        filters: key.filters.iter().map(owner_filter).collect(),
+        ..Default::default()
+    }
+}
+
+fn owner_filter(filter: &GpaFilter) -> geyser::SubscribeRequestFilterAccountsFilter {
+    let filter = match filter {
+        GpaFilter::DataSize(size) => Filter::Datasize(*size),
+        GpaFilter::TokenAccountState => Filter::TokenAccountState(true),
+        GpaFilter::Memcmp { offset, bytes } => {
+            Filter::Memcmp(geyser::SubscribeRequestFilterAccountsFilterMemcmp {
+                offset: *offset as u64,
+                data: Some(Data::Bytes(bytes.clone())),
+            })
+        }
+    };
+    geyser::SubscribeRequestFilterAccountsFilter {
+        filter: Some(filter),
+    }
+}
+
+fn is_refused(result: &Result<(), AccountSyncError>) -> bool {
+    matches!(result, Err(AccountSyncError::Stream(status)) if status.code() == tonic::Code::InvalidArgument)
 }
 
 fn decode_account(update: geyser::SubscribeUpdate) -> Option<StreamAccount> {
@@ -238,6 +309,13 @@ mod tests {
     };
 
     use super::*;
+
+    fn only(keys: HashSet<Pubkey>) -> Desired {
+        Desired {
+            keys,
+            ..Default::default()
+        }
+    }
 
     struct TestService {
         received: mpsc::Sender<(tonic::metadata::MetadataMap, geyser::SubscribeRequest)>,
@@ -281,7 +359,7 @@ mod tests {
         };
         config.validate().unwrap();
         let key = Pubkey::new_from_array([1; 32]);
-        let (_desired_tx, desired) = watch::channel(HashSet::from([key]));
+        let (_desired_tx, desired) = watch::channel(only(HashSet::from([key])));
         let (commands, mut command_rx) = mpsc::channel(8);
         let client = tokio::spawn(run(
             config,
@@ -303,9 +381,9 @@ mod tests {
                     Some(geyser::CommitmentLevel::Confirmed as i32)
                 );
                 assert!(
-                    matches!(command_rx.recv().await, Some(Command::Session(id)) if id == session)
+                    matches!(command_rx.recv().await, Some(Event::Session(id)) if id == session)
                 );
-                assert!(matches!(command_rx.recv().await, Some(Command::Session(0))));
+                assert!(matches!(command_rx.recv().await, Some(Event::Session(0))));
             }
         })
         .await;
@@ -361,9 +439,9 @@ mod tests {
     }
 
     struct Open {
-        desired: watch::Sender<HashSet<Pubkey>>,
+        desired: watch::Sender<Desired>,
         received: mpsc::UnboundedReceiver<Received>,
-        commands: mpsc::Receiver<Command>,
+        commands: mpsc::Receiver<Event>,
         calls: Arc<AtomicUsize>,
         cancel: CancellationToken,
         client: tokio::task::JoinHandle<()>,
@@ -394,7 +472,7 @@ mod tests {
                 keepalive_interval,
                 ..Default::default()
             };
-            let (desired, desired_rx) = watch::channel(keys);
+            let (desired, desired_rx) = watch::channel(only(keys));
             let (commands_tx, commands) = mpsc::channel(8);
             let client = tokio::spawn(run(
                 config,
@@ -444,9 +522,9 @@ mod tests {
             assert_eq!(accounts(&first.unwrap()), HashSet::from([key.to_string()]));
             assert!(matches!(
                 open.commands.recv().await,
-                Some(Command::Session(1))
+                Some(Event::Session(1))
             ));
-            open.desired.send_replace(HashSet::from([key, other]));
+            open.desired.send_replace(only(HashSet::from([key, other])));
             let (call, next) = open.next().await;
             assert_eq!(call, 1);
             assert_eq!(
@@ -469,13 +547,13 @@ mod tests {
             assert!(open.next().await.1.is_some());
             assert!(matches!(
                 open.commands.recv().await,
-                Some(Command::Session(1))
+                Some(Event::Session(1))
             ));
-            open.desired.send_replace(HashSet::new());
+            open.desired.send_replace(Desired::default());
             assert!(matches!(open.next().await, (1, None)));
             assert!(matches!(
                 open.commands.recv().await,
-                Some(Command::Session(0))
+                Some(Event::Session(0))
             ));
             assert_eq!(open.calls.load(Ordering::SeqCst), 1);
         })
@@ -511,7 +589,7 @@ mod tests {
             Pubkey::new_from_array([1; 32]),
             Pubkey::new_from_array([2; 32]),
         ]);
-        let request = make_request(&keys, CommitmentConfig::confirmed());
+        let request = make_request(&only(keys.clone()), CommitmentConfig::confirmed());
         assert_eq!(
             request.commitment,
             Some(geyser::CommitmentLevel::Confirmed as i32)
@@ -519,6 +597,41 @@ mod tests {
         let accounts = &request.accounts["accounts"].account;
         assert_eq!(accounts.len(), 2);
         assert!(keys.iter().all(|key| accounts.contains(&key.to_string())));
+    }
+
+    #[test]
+    fn owner_queries_become_owner_entries_without_accounts() {
+        let program = Pubkey::new_from_array([5; 32]);
+        let filters = [
+            solana_rpc_client_api::filter::RpcFilterType::DataSize(3),
+            solana_rpc_client_api::filter::RpcFilterType::Memcmp(
+                solana_rpc_client_api::filter::Memcmp::new_base58_encoded(8, &[1, 2]),
+            ),
+        ];
+        let desired = Desired {
+            owners: BTreeSet::from([GpaKey::new(program, &filters).unwrap()]),
+            ..Default::default()
+        };
+        let request = make_request(&desired, CommitmentConfig::processed());
+        assert_eq!(request.accounts.len(), 1);
+        let entry = &request.accounts["gpa_0"];
+        assert!(entry.account.is_empty());
+        assert_eq!(entry.owner, [program.to_string()]);
+        assert_eq!(entry.filters[0].filter, Some(Filter::Datasize(3)));
+        let Some(Filter::Memcmp(memcmp)) = &entry.filters[1].filter else {
+            panic!("want a memcmp filter");
+        };
+        assert_eq!(memcmp.offset, 8);
+        assert_eq!(memcmp.data, Some(Data::Bytes(vec![1, 2])));
+    }
+
+    #[test]
+    fn invalid_argument_is_a_refusal() {
+        let refused = Err(tonic::Status::invalid_argument("bad filter").into());
+        let other = Err(tonic::Status::unavailable("down").into());
+        assert!(is_refused(&refused));
+        assert!(!is_refused(&other));
+        assert!(!is_refused(&Ok(())));
     }
 
     #[test]

@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     cache::{Cache, CachedAccount},
-    transport::{self, StreamAccount},
+    transport::{self, Desired, Event, StreamAccount},
 };
 use crate::config::AccountSyncConfig;
 
@@ -43,6 +43,17 @@ pub(crate) enum Command {
     Pinned(HashSet<Pubkey>),
 }
 
+// A refusal ends the session like any other stream end.
+impl From<Event> for Command {
+    fn from(event: Event) -> Self {
+        match event {
+            Event::Session(session) => Command::Session(session),
+            Event::Stream { session, account } => Command::Stream { session, account },
+            Event::Refused => Command::Session(0),
+        }
+    }
+}
+
 struct Waiter {
     keys: Vec<Pubkey>,
     result: oneshot::Sender<Vec<CachedAccount>>,
@@ -58,7 +69,7 @@ struct Lane {
     dynamic: HashMap<Pubkey, Instant>,
     snapshots: HashSet<Pubkey>,
     waiters: Vec<Waiter>,
-    desired: watch::Sender<HashSet<Pubkey>>,
+    desired: watch::Sender<Desired>,
     session: u64,
     cancel: CancellationToken,
 }
@@ -70,7 +81,7 @@ pub(super) fn spawn(
     cancel: CancellationToken,
 ) -> (mpsc::Sender<Command>, JoinHandle<()>) {
     let (commands, receiver) = mpsc::channel(256);
-    let (desired, desired_rx) = watch::channel(HashSet::new());
+    let (desired, desired_rx) = watch::channel(Desired::default());
     let lane = Lane {
         pinned: config.pinned_accounts.clone(),
         config: config.clone(),
@@ -288,14 +299,18 @@ impl Lane {
     }
 
     fn refresh_desired(&mut self) {
-        let keys: HashSet<_> = self
+        let keys = self
             .pinned
             .iter()
             .chain(self.dynamic.keys())
             .copied()
             .collect();
-        if *self.desired.borrow() != keys {
-            self.desired.send_replace(keys);
+        let desired = Desired {
+            keys,
+            ..Default::default()
+        };
+        if *self.desired.borrow() != desired {
+            self.desired.send_replace(desired);
         }
     }
 
@@ -330,7 +345,7 @@ mod tests {
             ..Default::default()
         };
         let (commands, _receiver) = mpsc::channel(256);
-        let (desired, _watcher) = watch::channel(HashSet::new());
+        let (desired, _watcher) = watch::channel(Desired::default());
         Lane {
             config,
             commitment: CommitmentConfig::finalized(),
@@ -348,6 +363,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn desired_has_only_pinned_and_dynamic_keys() {
+        let mut lane = lane();
+        let (pinned, read) = (Pubkey::new_unique(), Pubkey::new_unique());
+        lane.set_pinned(HashSet::from([pinned]));
+        let (ready, _) = oneshot::channel();
+        let (result, _) = oneshot::channel();
+        lane.read(vec![read], ready, result);
+        lane.set_session(1);
+        lane.handle(Event::Refused.into());
+        let desired = lane.desired.borrow();
+        assert_eq!(desired.keys, HashSet::from([pinned, read]));
+        assert!(desired.owners.is_empty());
+        assert_eq!(lane.session, 0);
+    }
+
+    #[tokio::test]
     async fn duplicates_renew_one_dynamic_subscription() {
         let mut lane = lane();
         let key = Pubkey::new_unique();
@@ -355,7 +386,7 @@ mod tests {
         let (result_tx, _result_rx) = oneshot::channel();
         lane.read(vec![key, key], ready_tx, result_tx);
         ready_rx.await.unwrap();
-        assert_eq!(lane.desired.borrow().len(), 1);
+        assert_eq!(lane.desired.borrow().keys.len(), 1);
         lane.write_rpc(key, None, 1);
         assert!(lane.cache.get(&key).is_some());
         lane.dynamic
@@ -376,7 +407,7 @@ mod tests {
         lane.dynamic
             .insert(key, Instant::now() - std::time::Duration::from_secs(1));
         lane.expire_dynamic();
-        assert!(lane.desired.borrow().contains(&key));
+        assert!(lane.desired.borrow().keys.contains(&key));
         assert!(lane.cache.get(&key).is_some());
         lane.set_pinned(HashSet::new());
         assert!(lane.desired.borrow().is_empty());
@@ -457,7 +488,7 @@ mod tests {
         lane.read(vec![added], ready, result);
         assert_eq!(lane.session, 1);
         assert!(lane.cache.get(&kept).is_some());
-        assert_eq!(*lane.desired.borrow(), HashSet::from([kept, added]));
+        assert_eq!(lane.desired.borrow().keys, HashSet::from([kept, added]));
         assert!(lane.snapshots.contains(&added));
     }
 
@@ -559,7 +590,7 @@ mod tests {
         lane.write_rpc(key, None, 1);
         lane.set_pinned(HashSet::new());
         assert!(lane.cache.get(&key).is_some());
-        assert!(lane.desired.borrow().contains(&key));
+        assert!(lane.desired.borrow().keys.contains(&key));
     }
 
     #[test]

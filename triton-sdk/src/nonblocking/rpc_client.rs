@@ -1,24 +1,33 @@
-use std::{ops::Deref, sync::Arc, time::Duration};
+use std::{collections::HashMap, ops::Deref, sync::Arc, time::Duration};
 
+use serde_json::json;
 use solana_account::Account;
-use solana_account_decoder_client_types::UiAccount;
+use solana_account_decoder_client_types::{UiAccount, UiAccountEncoding};
 use solana_client::nonblocking::rpc_client::RpcClient as SolanaRpcClient;
 use solana_commitment_config::CommitmentConfig;
 use solana_pubkey::Pubkey;
 use solana_rpc_client_api::{
-    client_error::Result as ClientResult,
+    client_error::{Error as ClientError, ErrorKind as ClientErrorKind, Result as ClientResult},
     config::RpcProgramAccountsConfig,
-    request::RpcError,
-    response::{Response, RpcResponseContext, RpcResult},
+    custom_error::JSON_RPC_SERVER_ERROR_MIN_CONTEXT_SLOT_NOT_REACHED,
+    request::{RpcError, RpcRequest, RpcResponseErrorData},
+    response::{OptionalContext, Response, RpcKeyedAccount, RpcResponseContext, RpcResult},
 };
 
 use crate::account_sync::runtime::PreparedRead;
-use crate::account_sync::{cache::CachedAccount, lane::Command};
+use crate::account_sync::{
+    cache::CachedAccount,
+    gpa::{self, GpaKey},
+    gpa_lane::{GpaCommand, GpaReply, ProgramAccounts},
+    lane::Command,
+};
 use crate::{
     account_sync::AccountSyncRuntime,
     config::AccountSyncConfig,
     error::{AccountSyncError, ConfigError},
 };
+
+const MAX_MULTIPLE_ACCOUNTS: usize = 100;
 
 /// A Solana RPC client
 #[derive(Clone)]
@@ -187,7 +196,7 @@ impl RpcClient<Configured> {
         pubkeys: &[Pubkey],
         commitment: CommitmentConfig,
     ) -> RpcResult<Vec<Option<Account>>> {
-        if pubkeys.is_empty() || pubkeys.len() > 100 {
+        if pubkeys.is_empty() || pubkeys.len() > MAX_MULTIPLE_ACCOUNTS {
             return self
                 .inner
                 .get_multiple_accounts_with_commitment(pubkeys, commitment)
@@ -233,7 +242,14 @@ impl RpcClient<Configured> {
         &self,
         pubkey: &Pubkey,
     ) -> ClientResult<Vec<(Pubkey, Account)>> {
-        self.inner.get_program_accounts(pubkey).await
+        let config = RpcProgramAccountsConfig::default();
+        match self.cached_program_accounts(pubkey, &config).await {
+            Some(result) => Ok(result?
+                .into_iter()
+                .map(|(key, account)| (key, Arc::unwrap_or_clone(account)))
+                .collect()),
+            None => self.inner.get_program_accounts(pubkey).await,
+        }
     }
 
     pub async fn get_program_ui_accounts_with_config(
@@ -241,10 +257,162 @@ impl RpcClient<Configured> {
         pubkey: &Pubkey,
         config: RpcProgramAccountsConfig,
     ) -> ClientResult<Vec<(Pubkey, UiAccount)>> {
-        self.inner
-            .get_program_ui_accounts_with_config(pubkey, config)
-            .await
+        let Some(result) = self.cached_program_accounts(pubkey, &config).await else {
+            return self
+                .inner
+                .get_program_ui_accounts_with_config(pubkey, config)
+                .await;
+        };
+        let accounts = result?;
+        let encoding = config
+            .account_config
+            .encoding
+            .unwrap_or(UiAccountEncoding::Binary);
+        let commitment = self.gpa_commitment(&config);
+        let mints = self
+            .answer_mints(pubkey, &accounts, encoding, commitment)
+            .await;
+        let slice = config.account_config.data_slice;
+        if gpa::needs_rpc(&accounts, encoding, slice, &mints) {
+            return self
+                .inner
+                .get_program_ui_accounts_with_config(pubkey, config)
+                .await;
+        }
+        Ok(gpa::encode_answer(&accounts, encoding, slice, &mints))
     }
+
+    fn gpa_commitment(&self, config: &RpcProgramAccountsConfig) -> CommitmentConfig {
+        config
+            .account_config
+            .commitment
+            .unwrap_or_else(|| self.inner.commitment())
+    }
+
+    // Returns `None` when the call must go to RPC uncached.
+    async fn cached_program_accounts(
+        &self,
+        program: &Pubkey,
+        config: &RpcProgramAccountsConfig,
+    ) -> Option<ClientResult<ProgramAccounts>> {
+        if !self.mode.account_sync.gpa_enabled() {
+            return None;
+        }
+        let filters = config.filters.as_deref().unwrap_or_default();
+        let key = GpaKey::new(*program, filters).ok()?;
+        let commitment = self.gpa_commitment(config);
+        let (reply, commands) = self
+            .mode
+            .account_sync
+            .gpa_read(commitment, key.clone())
+            .await
+            .ok()?;
+        let seed = GpaSeed {
+            program,
+            config,
+            commitment,
+            key,
+            commands: &commands,
+        };
+        match reply {
+            GpaReply::Hit { accounts, slot } => {
+                Some(check_min_context_slot(config, slot).map(|()| accounts))
+            }
+            GpaReply::Load { session } => Some(self.load_program_accounts(seed, session).await),
+            GpaReply::Rpc => None,
+        }
+    }
+
+    // Loads full data with the context slot, then hands the accounts to the lane.
+    async fn load_program_accounts(
+        &self,
+        seed: GpaSeed<'_>,
+        session: u64,
+    ) -> ClientResult<ProgramAccounts> {
+        let mut config = seed.config.clone();
+        config.account_config.encoding = Some(UiAccountEncoding::Base64);
+        config.account_config.data_slice = None;
+        config.account_config.commitment = Some(seed.commitment);
+        config.with_context = Some(true);
+        let response: OptionalContext<Vec<RpcKeyedAccount>> = self
+            .inner
+            .send(
+                RpcRequest::GetProgramAccounts,
+                json!([seed.program.to_string(), config]),
+            )
+            .await?;
+        let (slot, keyed) = match response {
+            OptionalContext::Context(response) => (response.context.slot, response.value),
+            OptionalContext::NoContext(value) => (0, value),
+        };
+        let accounts = decode_keyed(keyed)?;
+        let loaded = GpaCommand::Loaded {
+            session,
+            key: seed.key,
+            accounts: accounts.clone(),
+            slot,
+        };
+        let _ = seed.commands.send(loaded).await;
+        Ok(accounts)
+    }
+
+    // jsonParsed token accounts need their mints, read in batches through the account cache.
+    async fn answer_mints(
+        &self,
+        program: &Pubkey,
+        accounts: &ProgramAccounts,
+        encoding: UiAccountEncoding,
+        commitment: CommitmentConfig,
+    ) -> HashMap<Pubkey, Account> {
+        let mut mints = HashMap::new();
+        if encoding != UiAccountEncoding::JsonParsed || !gpa::is_token_program(program) {
+            return mints;
+        }
+        for chunk in gpa::unique_mints(accounts).chunks(MAX_MULTIPLE_ACCOUNTS) {
+            let Ok(response) = self
+                .get_multiple_accounts_with_commitment(chunk, commitment)
+                .await
+            else {
+                continue;
+            };
+            let found = chunk.iter().zip(response.value);
+            mints.extend(found.filter_map(|(mint, account)| Some((*mint, account?))));
+        }
+        mints
+    }
+}
+
+struct GpaSeed<'a> {
+    program: &'a Pubkey,
+    config: &'a RpcProgramAccountsConfig,
+    commitment: CommitmentConfig,
+    key: GpaKey,
+    commands: &'a tokio::sync::mpsc::Sender<GpaCommand>,
+}
+
+fn check_min_context_slot(config: &RpcProgramAccountsConfig, slot: u64) -> ClientResult<()> {
+    match config.account_config.min_context_slot {
+        Some(min) if min > slot => Err(ClientError::new_with_request(
+            ClientErrorKind::RpcError(RpcError::RpcResponseError {
+                code: JSON_RPC_SERVER_ERROR_MIN_CONTEXT_SLOT_NOT_REACHED,
+                message: "Minimum context slot has not been reached".into(),
+                data: RpcResponseErrorData::Empty,
+            }),
+            RpcRequest::GetProgramAccounts,
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn decode_keyed(keyed: Vec<RpcKeyedAccount>) -> ClientResult<ProgramAccounts> {
+    keyed
+        .into_iter()
+        .map(|keyed| {
+            let account = Arc::new(keyed.account.to_account()?);
+            Some((keyed.pubkey.parse().ok()?, account))
+        })
+        .collect::<Option<_>>()
+        .ok_or_else(|| RpcError::ParseError("program account".into()).into())
 }
 
 fn buffered_multiple(values: Vec<CachedAccount>) -> Option<Response<Vec<Option<Account>>>> {

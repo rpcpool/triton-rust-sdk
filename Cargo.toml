@@ -19,10 +19,12 @@ publish = false
 [workspace.dependencies]
 solana-client = "4.3.0"
 solana-account = "4.5.0"
+solana-account-decoder = { version = "4.3.0", features = ["agave-unstable-api"] }
 solana-account-decoder-client-types = { version = "4.3.0", features = ["agave-unstable-api"] }
 solana-commitment-config = "3.1.1"
 solana-pubkey = "4.3.0"
 solana-rpc-client-api = "4.3.0"
+spl-token-2022-interface = "3.1.1"
 tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tokio-stream = "0.1"

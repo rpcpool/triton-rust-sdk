@@ -1,7 +1,120 @@
-//! getProgramAccounts filter rules shared with the account-sync server.
+//! getProgramAccounts cache keys, filter rules shared with the account-sync server, and answers.
 
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
+
+use solana_account::Account;
+use solana_account_decoder::{
+    encode_ui_account,
+    parse_account_data::{AccountAdditionalDataV3, SplTokenAdditionalDataV2},
+    parse_token::get_token_account_mint,
+};
+use solana_account_decoder_client_types::{UiAccount, UiAccountEncoding, UiDataSliceConfig};
 use solana_pubkey::Pubkey;
 use solana_rpc_client_api::filter::RpcFilterType;
+use spl_token_2022_interface::{
+    extension::{
+        BaseStateWithExtensions, StateWithExtensions, interest_bearing_mint::InterestBearingConfig,
+        scaled_ui_amount::ScaledUiAmountConfig,
+    },
+    state::Mint,
+};
+use tokio::time::Instant;
+
+use super::{cache::Cache, gpa_lane::ProgramAccounts};
+
+const MAX_FILTERS: usize = 4;
+const MAX_MEMCMP_BYTES: usize = 128;
+const TOKEN_PROGRAM_IDS: [Pubkey; 2] = [
+    Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"),
+    Pubkey::from_str_const("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"),
+];
+const TOKEN_KEY_OFFSETS: [usize; 3] = [0, 32, 76];
+const TOKEN_KEY_LEN: usize = 32;
+const TOKEN_ACCOUNT_LEN: usize = 165;
+const MULTISIG_LEN: usize = 355;
+const TOKEN_STATE_OFFSET: usize = 108;
+const TOKEN_ACCOUNT_TYPE: u8 = 2;
+const MAX_BASE58_BYTES: usize = 128;
+
+/// One filter with memcmp bytes decoded, so equal queries give equal keys.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum GpaFilter {
+    DataSize(u64),
+    Memcmp { offset: usize, bytes: Vec<u8> },
+    TokenAccountState,
+}
+
+/// A cached program query: the program and its sorted, decoded filters.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct GpaKey {
+    pub program: Pubkey,
+    pub filters: Vec<GpaFilter>,
+}
+
+impl GpaKey {
+    /// Builds a key and checks it against the server's owner filter rules.
+    ///
+    /// # Arguments
+    /// * `program` - the program that owns the accounts.
+    /// * `filters` - the query filters as sent to RPC.
+    ///
+    /// # Errors
+    /// The reason the server would refuse the filters.
+    pub fn new(program: Pubkey, filters: &[RpcFilterType]) -> Result<Self, &'static str> {
+        let mut filters = filters
+            .iter()
+            .map(normalize)
+            .collect::<Result<Vec<_>, _>>()?;
+        check_rules(&program, &filters)?;
+        filters.sort();
+        Ok(Self { program, filters })
+    }
+
+    /// Returns true when RPC would return `account` for this query.
+    pub fn matches(&self, account: &Account) -> bool {
+        account.owner == self.program
+            && account.lamports > 0
+            && self
+                .filters
+                .iter()
+                .all(|filter| filter_matches(filter, &account.data))
+    }
+}
+
+/// The accounts of one cached query. Tombstones mark accounts that stopped matching.
+pub(super) struct GpaEntry {
+    pub accounts: Cache<Arc<Account>>,
+    pub created: Instant,
+    pub loaded: bool,
+}
+
+impl GpaEntry {
+    pub fn new() -> Self {
+        Self {
+            accounts: Cache::default(),
+            created: Instant::now(),
+            loaded: false,
+        }
+    }
+
+    pub fn snapshot(&self) -> ProgramAccounts {
+        self.accounts
+            .iter()
+            .filter_map(|(key, entry)| Some((*key, entry.account.clone()?)))
+            .collect()
+    }
+
+    /// Keys of the accounts in the answer, without tombstones.
+    pub fn live_keys(&self) -> impl Iterator<Item = &Pubkey> {
+        self.accounts
+            .iter()
+            .filter(|(_, entry)| entry.account.is_some())
+            .map(|(key, _)| key)
+    }
+}
 
 // Rules match the account-sync server's owner filter limits.
 /// Checks a program query against the server's owner filter rules.
@@ -13,14 +126,204 @@ use solana_rpc_client_api::filter::RpcFilterType;
 /// # Errors
 /// The reason the server would refuse the filters.
 #[allow(dead_code)]
-pub(crate) fn validate(_program: &Pubkey, _filters: &[RpcFilterType]) -> Result<(), &'static str> {
-    Err("gPA filter rules are not implemented")
+pub(crate) fn validate(program: &Pubkey, filters: &[RpcFilterType]) -> Result<(), &'static str> {
+    GpaKey::new(*program, filters).map(|_| ())
+}
+
+fn normalize(filter: &RpcFilterType) -> Result<GpaFilter, &'static str> {
+    match filter {
+        RpcFilterType::DataSize(size) => Ok(GpaFilter::DataSize(*size)),
+        RpcFilterType::TokenAccountState => Ok(GpaFilter::TokenAccountState),
+        RpcFilterType::Memcmp(memcmp) => {
+            let bytes = memcmp.bytes().ok_or("memcmp has invalid bytes")?;
+            Ok(GpaFilter::Memcmp {
+                offset: memcmp.offset(),
+                bytes: bytes.into_owned(),
+            })
+        }
+    }
+}
+
+fn check_rules(program: &Pubkey, filters: &[GpaFilter]) -> Result<(), &'static str> {
+    if filters.len() > MAX_FILTERS {
+        return Err("more than 4 filters");
+    }
+    let sizes = filters
+        .iter()
+        .filter(|filter| matches!(filter, GpaFilter::DataSize(_)))
+        .count();
+    if sizes > 1 {
+        return Err("dataSize used more than once");
+    }
+    filters.iter().try_for_each(check_memcmp)?;
+    check_token_rule(program, filters)
+}
+
+fn check_memcmp(filter: &GpaFilter) -> Result<(), &'static str> {
+    let GpaFilter::Memcmp { offset, bytes } = filter else {
+        return Ok(());
+    };
+    if bytes.len() > MAX_MEMCMP_BYTES {
+        return Err("memcmp data too large");
+    }
+    offset
+        .checked_add(bytes.len())
+        .map(|_| ())
+        .ok_or("memcmp offset plus data length overflows")
+}
+
+fn check_token_rule(program: &Pubkey, filters: &[GpaFilter]) -> Result<(), &'static str> {
+    let has_key = filters.iter().any(|filter| {
+        matches!(filter, GpaFilter::Memcmp { offset, bytes }
+            if bytes.len() == TOKEN_KEY_LEN && TOKEN_KEY_OFFSETS.contains(offset))
+    });
+    if is_token_program(program) && !has_key {
+        return Err("a token program query needs a 32-byte memcmp at offset 0, 32 or 76");
+    }
+    Ok(())
+}
+
+pub(crate) fn is_token_program(program: &Pubkey) -> bool {
+    TOKEN_PROGRAM_IDS.contains(program)
+}
+
+fn filter_matches(filter: &GpaFilter, data: &[u8]) -> bool {
+    match filter {
+        GpaFilter::DataSize(size) => data.len() as u64 == *size,
+        GpaFilter::Memcmp { offset, bytes } => data
+            .get(*offset..offset.saturating_add(bytes.len()))
+            .is_some_and(|window| window == bytes.as_slice()),
+        GpaFilter::TokenAccountState => is_initialized_token_account(data),
+    }
+}
+
+// An initialized base-size account, or an extended one typed as Account. 355 bytes is a multisig.
+fn is_initialized_token_account(data: &[u8]) -> bool {
+    let len = data.len();
+    let typed = len == TOKEN_ACCOUNT_LEN
+        || (len > TOKEN_ACCOUNT_LEN
+            && len != MULTISIG_LEN
+            && data[TOKEN_ACCOUNT_LEN] == TOKEN_ACCOUNT_TYPE);
+    typed
+        && data
+            .get(TOKEN_STATE_OFFSET)
+            .is_some_and(|state| *state != 0)
+}
+
+/// Returns the mint of an SPL Token or Token-2022 account, or `None` for other data.
+pub(crate) fn token_mint(data: &[u8]) -> Option<Pubkey> {
+    get_token_account_mint(data)
+}
+
+/// Returns the decimals of a mint account, with or without Token-2022 extensions.
+pub(crate) fn mint_decimals(data: &[u8]) -> Option<u8> {
+    let mint = StateWithExtensions::<Mint>::unpack(data).ok()?;
+    Some(mint.base.decimals)
+}
+
+/// Returns the distinct mints of the token accounts in `accounts`.
+pub(crate) fn unique_mints(accounts: &[(Pubkey, Arc<Account>)]) -> Vec<Pubkey> {
+    let mints: HashSet<Pubkey> = accounts
+        .iter()
+        .filter_map(|(_, account)| token_mint(&account.data))
+        .collect();
+    mints.into_iter().collect()
+}
+
+/// Returns true when the cache cannot give RPC's answer, so the call goes to RPC.
+///
+/// # Arguments
+/// * `accounts` - the cached answer.
+/// * `encoding` - the requested encoding.
+/// * `data_slice` - the requested data slice, if any.
+/// * `mints` - the mint accounts of the answer's token accounts.
+///
+/// # Returns
+/// True for base58 data over 128 bytes (RPC returns an error), or a jsonParsed mint whose
+/// UI amount depends on the clock.
+pub(crate) fn needs_rpc(
+    accounts: &[(Pubkey, Arc<Account>)],
+    encoding: UiAccountEncoding,
+    data_slice: Option<UiDataSliceConfig>,
+    mints: &HashMap<Pubkey, Account>,
+) -> bool {
+    match encoding {
+        UiAccountEncoding::Binary | UiAccountEncoding::Base58 => accounts
+            .iter()
+            .any(|(_, account)| sliced_len(account.data.len(), data_slice) > MAX_BASE58_BYTES),
+        UiAccountEncoding::JsonParsed => mints
+            .values()
+            .any(|mint| has_ui_amount_extension(&mint.data)),
+        _ => false,
+    }
+}
+
+fn sliced_len(len: usize, data_slice: Option<UiDataSliceConfig>) -> usize {
+    data_slice.map_or(len, |slice| {
+        len.saturating_sub(slice.offset).min(slice.length)
+    })
+}
+
+fn has_ui_amount_extension(data: &[u8]) -> bool {
+    let Ok(mint) = StateWithExtensions::<Mint>::unpack(data) else {
+        return false;
+    };
+    mint.get_extension::<InterestBearingConfig>().is_ok()
+        || mint.get_extension::<ScaledUiAmountConfig>().is_ok()
+}
+
+/// Encodes cached accounts the way RPC would, slicing data locally.
+///
+/// # Arguments
+/// * `accounts` - the full accounts of the query.
+/// * `encoding` - the requested encoding.
+/// * `data_slice` - the requested data slice, if any.
+/// * `mints` - mint accounts by mint, used for jsonParsed token accounts.
+///
+/// # Returns
+/// The accounts as RPC returns them.
+pub(crate) fn encode_answer(
+    accounts: &[(Pubkey, Arc<Account>)],
+    encoding: UiAccountEncoding,
+    data_slice: Option<UiDataSliceConfig>,
+    mints: &HashMap<Pubkey, Account>,
+) -> Vec<(Pubkey, UiAccount)> {
+    accounts
+        .iter()
+        .map(|(key, account)| {
+            let extra = token_data(account, mints);
+            let ui = encode_ui_account(key, account.as_ref(), encoding, extra, data_slice);
+            (*key, ui)
+        })
+        .collect()
+}
+
+fn token_data(
+    account: &Account,
+    mints: &HashMap<Pubkey, Account>,
+) -> Option<AccountAdditionalDataV3> {
+    let mint = mints.get(&token_mint(&account.data)?)?;
+    let decimals = mint_decimals(&mint.data)?;
+    Some(AccountAdditionalDataV3 {
+        spl_token_additional_data: Some(SplTokenAdditionalDataV2::with_decimals(decimals)),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solana_rpc_client_api::{config::RpcProgramAccountsConfig, filter::Memcmp};
+    use solana_account_decoder_client_types::UiAccountData;
+    use solana_rpc_client_api::{
+        config::RpcProgramAccountsConfig,
+        filter::{Memcmp, MemcmpEncodedBytes},
+    };
+    use spl_token_2022_interface::{
+        extension::{
+            BaseStateWithExtensionsMut, ExtensionType, StateWithExtensionsMut,
+            immutable_owner::ImmutableOwner, mint_close_authority::MintCloseAuthority,
+        },
+        state::{Account as TokenAccount, AccountState},
+    };
 
     const TOKEN: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 
@@ -65,5 +368,285 @@ mod tests {
         for (name, program, filters) in cases {
             assert!(validate(&program, &filters).is_err(), "{name}");
         }
+    }
+
+    #[test]
+    fn key_ignores_memcmp_encoding_and_filter_order() {
+        let program = Pubkey::new_unique();
+        let bytes = vec![3, 4, 5];
+        let base58 = RpcFilterType::Memcmp(Memcmp::new_base58_encoded(8, &bytes));
+        let raw = RpcFilterType::Memcmp(Memcmp::new_raw_bytes(8, bytes));
+        let size = RpcFilterType::DataSize(10);
+        let first = GpaKey::new(program, &[base58, size.clone()]).unwrap();
+        let second = GpaKey::new(program, &[size, raw]).unwrap();
+        assert_eq!(first, second);
+        let bad = RpcFilterType::Memcmp(Memcmp::new(0, MemcmpEncodedBytes::Base58("0OIl".into())));
+        assert!(GpaKey::new(program, &[bad]).is_err());
+    }
+
+    #[test]
+    fn matches_checks_owner_lamports_and_every_filter() {
+        let program = Pubkey::new_unique();
+        let key = GpaKey::new(
+            program,
+            &[
+                RpcFilterType::DataSize(4),
+                RpcFilterType::Memcmp(Memcmp::new_raw_bytes(1, vec![7, 8])),
+            ],
+        )
+        .unwrap();
+        let account = Account {
+            lamports: 1,
+            data: vec![0, 7, 8, 0],
+            owner: program,
+            ..Default::default()
+        };
+        assert!(key.matches(&account));
+        let wrong_data = Account {
+            data: vec![0, 7, 9, 0],
+            ..account.clone()
+        };
+        let wrong_owner = Account {
+            owner: Pubkey::new_unique(),
+            ..account.clone()
+        };
+        let empty = Account {
+            lamports: 0,
+            ..account.clone()
+        };
+        let short = Account {
+            data: vec![0, 7],
+            ..account
+        };
+        for account in [wrong_data, wrong_owner, empty, short] {
+            assert!(!key.matches(&account));
+        }
+    }
+
+    #[test]
+    fn token_account_state_needs_initialized_account() {
+        let mut data = vec![0; TOKEN_ACCOUNT_LEN];
+        assert!(!is_initialized_token_account(&data));
+        data[TOKEN_STATE_OFFSET] = 1;
+        assert!(is_initialized_token_account(&data));
+        data.push(0);
+        assert!(!is_initialized_token_account(&data));
+        data[TOKEN_ACCOUNT_LEN] = TOKEN_ACCOUNT_TYPE;
+        assert!(is_initialized_token_account(&data));
+        data.resize(MULTISIG_LEN, 0);
+        assert!(!is_initialized_token_account(&data));
+        data.push(0);
+        assert!(is_initialized_token_account(&data));
+    }
+
+    #[test]
+    fn answer_applies_encoding_and_data_slice() {
+        let key = Pubkey::new_unique();
+        let account = Account {
+            lamports: 5,
+            data: vec![1, 2, 3, 4],
+            owner: Pubkey::new_unique(),
+            ..Default::default()
+        };
+        let slice = UiDataSliceConfig {
+            offset: 1,
+            length: 2,
+        };
+        let accounts = [(key, Arc::new(account))];
+        let answer = encode_answer(
+            &accounts,
+            UiAccountEncoding::Base64,
+            Some(slice),
+            &HashMap::new(),
+        );
+        assert_eq!(answer[0].0, key);
+        assert_eq!(answer[0].1.data.decode(), Some(vec![2, 3]));
+        assert_eq!(answer[0].1.space, Some(4));
+        let answer = encode_answer(
+            &accounts,
+            UiAccountEncoding::Base64Zstd,
+            None,
+            &HashMap::new(),
+        );
+        assert!(matches!(
+            answer[0].1.data,
+            UiAccountData::Binary(_, UiAccountEncoding::Base64Zstd)
+        ));
+    }
+
+    #[test]
+    fn json_parsed_token_account_uses_mint_decimals() {
+        let token: Pubkey = TOKEN.parse().unwrap();
+        let mint = Pubkey::new_unique();
+        let mut data = vec![0; TOKEN_ACCOUNT_LEN];
+        data[..32].copy_from_slice(mint.as_ref());
+        data[64..72].copy_from_slice(&1_500u64.to_le_bytes());
+        data[TOKEN_STATE_OFFSET] = 1;
+        let account = Account {
+            lamports: 1,
+            data,
+            owner: token,
+            ..Default::default()
+        };
+        assert_eq!(token_mint(&account.data), Some(mint));
+        let mut mint_data = vec![0; 82];
+        mint_data[44] = 3;
+        mint_data[45] = 1;
+        assert_json_amount(account, mint, mint_data);
+    }
+
+    #[test]
+    fn json_parsed_token_2022_extended_account_uses_extended_mint() {
+        let mint = Pubkey::new_unique();
+        let data = extended_token_account(mint, 1_500);
+        assert!(data.len() > TOKEN_ACCOUNT_LEN);
+        assert_eq!(token_mint(&data), Some(mint));
+        let mint_data = extended_mint(3, ExtensionType::MintCloseAuthority);
+        assert!(mint_data.len() > 82);
+        assert_eq!(mint_decimals(&mint_data), Some(3));
+        let account = Account {
+            lamports: 1,
+            data,
+            owner: TOKEN_PROGRAM_IDS[1],
+            ..Default::default()
+        };
+        assert_json_amount(account, mint, mint_data);
+    }
+
+    #[test]
+    fn needs_rpc_for_large_base58_data_and_clock_dependent_mints() {
+        let account = |len| {
+            let data = vec![0; len];
+            (
+                Pubkey::new_unique(),
+                Arc::new(Account {
+                    data,
+                    ..Default::default()
+                }),
+            )
+        };
+        let none = HashMap::new();
+        let small = [account(128)];
+        let large = [account(129)];
+        let slice = UiDataSliceConfig {
+            offset: 1,
+            length: 200,
+        };
+        assert!(!needs_rpc(&small, UiAccountEncoding::Base58, None, &none));
+        assert!(needs_rpc(&large, UiAccountEncoding::Binary, None, &none));
+        assert!(needs_rpc(&large, UiAccountEncoding::Base58, None, &none));
+        assert!(!needs_rpc(
+            &large,
+            UiAccountEncoding::Base58,
+            Some(slice),
+            &none
+        ));
+        assert!(!needs_rpc(&large, UiAccountEncoding::Base64, None, &none));
+        let mint = |extension| {
+            let data = extended_mint(6, extension);
+            HashMap::from([(
+                Pubkey::new_unique(),
+                Account {
+                    data,
+                    ..Default::default()
+                },
+            )])
+        };
+        let json = UiAccountEncoding::JsonParsed;
+        assert!(!needs_rpc(
+            &small,
+            json,
+            None,
+            &mint(ExtensionType::MintCloseAuthority)
+        ));
+        assert!(needs_rpc(
+            &small,
+            json,
+            None,
+            &mint(ExtensionType::ScaledUiAmount)
+        ));
+        assert!(needs_rpc(
+            &small,
+            json,
+            None,
+            &mint(ExtensionType::InterestBearingConfig)
+        ));
+    }
+
+    #[test]
+    fn unique_mints_drops_duplicates_and_non_token_data() {
+        let mint = Pubkey::new_unique();
+        let token = |data| {
+            (
+                Pubkey::new_unique(),
+                Arc::new(Account {
+                    data,
+                    ..Default::default()
+                }),
+            )
+        };
+        let accounts = [
+            token(extended_token_account(mint, 1)),
+            token(extended_token_account(mint, 2)),
+            token(vec![0; 10]),
+        ];
+        assert_eq!(unique_mints(&accounts), vec![mint]);
+    }
+
+    fn assert_json_amount(account: Account, mint: Pubkey, mint_data: Vec<u8>) {
+        let mints = HashMap::from([(
+            mint,
+            Account {
+                data: mint_data,
+                ..Default::default()
+            },
+        )]);
+        let answer = encode_answer(
+            &[(Pubkey::new_unique(), Arc::new(account))],
+            UiAccountEncoding::JsonParsed,
+            None,
+            &mints,
+        );
+        let UiAccountData::Json(parsed) = &answer[0].1.data else {
+            panic!("want parsed token account");
+        };
+        let amount = &parsed.parsed["info"]["tokenAmount"];
+        assert_eq!(amount["decimals"], 3);
+        assert_eq!(amount["uiAmountString"], "1.5");
+    }
+
+    fn extended_token_account(mint: Pubkey, amount: u64) -> Vec<u8> {
+        let extensions = [ExtensionType::ImmutableOwner];
+        let len = ExtensionType::try_calculate_account_len::<TokenAccount>(&extensions).unwrap();
+        let mut data = vec![0; len];
+        let mut state =
+            StateWithExtensionsMut::<TokenAccount>::unpack_uninitialized(&mut data).unwrap();
+        state.init_extension::<ImmutableOwner>(true).unwrap();
+        state.base.mint = mint;
+        state.base.amount = amount;
+        state.base.state = AccountState::Initialized;
+        state.pack_base();
+        state.init_account_type().unwrap();
+        data
+    }
+
+    fn extended_mint(decimals: u8, extension: ExtensionType) -> Vec<u8> {
+        let len = ExtensionType::try_calculate_account_len::<Mint>(&[extension]).unwrap();
+        let mut data = vec![0; len];
+        let mut mint = StateWithExtensionsMut::<Mint>::unpack_uninitialized(&mut data).unwrap();
+        match extension {
+            ExtensionType::ScaledUiAmount => {
+                drop(mint.init_extension::<ScaledUiAmountConfig>(true))
+            }
+            ExtensionType::InterestBearingConfig => {
+                drop(mint.init_extension::<InterestBearingConfig>(true))
+            }
+            _ => drop(mint.init_extension::<MintCloseAuthority>(true)),
+        }
+        mint.base.decimals = decimals;
+        mint.base.is_initialized = true;
+        mint.pack_base();
+        mint.init_account_type().unwrap();
+        data
     }
 }

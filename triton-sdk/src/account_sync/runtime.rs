@@ -18,19 +18,24 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     cache::CachedAccount,
+    gpa::GpaKey,
+    gpa_lane::{self, GpaCommand, GpaReply},
     lane::{self, Command},
 };
 use crate::{config::AccountSyncConfig, error::AccountSyncError};
 
-struct LaneHandle {
-    commands: mpsc::Sender<Command>,
+struct LaneHandle<C> {
+    commands: mpsc::Sender<C>,
     task: JoinHandle<()>,
 }
+
+type Lanes<C> = Mutex<HashMap<CommitmentConfig, LaneHandle<C>>>;
 
 pub(crate) struct AccountSyncRuntime {
     config: ConfigMutex<AccountSyncConfig>,
     inner: Arc<SolanaRpcClient>,
-    lanes: Mutex<HashMap<CommitmentConfig, LaneHandle>>,
+    lanes: Lanes<Command>,
+    gpa_lanes: Lanes<GpaCommand>,
     cancel: CancellationToken,
     closed: AtomicBool,
 }
@@ -46,6 +51,7 @@ impl AccountSyncRuntime {
             config: ConfigMutex::new(config),
             inner,
             lanes: Mutex::new(HashMap::new()),
+            gpa_lanes: Mutex::new(HashMap::new()),
             cancel: CancellationToken::new(),
             closed: AtomicBool::new(false),
         }
@@ -86,26 +92,74 @@ impl AccountSyncRuntime {
         })
     }
 
+    pub fn gpa_enabled(&self) -> bool {
+        self.config
+            .lock()
+            .expect("account-sync config poisoned")
+            .gpa
+            .is_some()
+    }
+
+    /// Asks the gPA lane how to serve a program query. Waits up to `cache_miss_wait` for the stream.
+    ///
+    /// # Arguments
+    /// * `commitment` - selects the gPA lane, which starts on first use.
+    /// * `key` - the program query.
+    ///
+    /// # Returns
+    /// The lane's reply and its command sender, for `GpaCommand::Loaded`.
+    ///
+    /// # Errors
+    /// When the runtime is closed or the stream does not start in time.
+    pub async fn gpa_read(
+        &self,
+        commitment: CommitmentConfig,
+        key: GpaKey,
+    ) -> Result<(GpaReply, mpsc::Sender<GpaCommand>), AccountSyncError> {
+        let commands = self
+            .get_or_spawn(&self.gpa_lanes, commitment, |config, cancel| {
+                gpa_lane::spawn(config, commitment, cancel)
+            })
+            .await?;
+        let (reply, reply_rx) = oneshot::channel();
+        tokio::select! {
+            _ = self.cancel.cancelled() => return Err(AccountSyncError::Closed),
+            result = commands.send(GpaCommand::Read { key, reply }) => result.map_err(|_| AccountSyncError::ChannelClosed)?,
+        }
+        let reply = tokio::time::timeout(self.cache_miss_wait(), reply_rx)
+            .await
+            .map_err(|_| AccountSyncError::ChannelClosed)?
+            .map_err(|_| AccountSyncError::ChannelClosed)?;
+        Ok((reply, commands))
+    }
+
     async fn lane(
         &self,
         commitment: CommitmentConfig,
     ) -> Result<mpsc::Sender<Command>, AccountSyncError> {
+        self.get_or_spawn(&self.lanes, commitment, |config, cancel| {
+            lane::spawn(config, commitment, self.inner.clone(), cancel)
+        })
+        .await
+    }
+
+    async fn get_or_spawn<C>(
+        &self,
+        lanes: &Lanes<C>,
+        commitment: CommitmentConfig,
+        spawn: impl FnOnce(AccountSyncConfig, CancellationToken) -> (mpsc::Sender<C>, JoinHandle<()>),
+    ) -> Result<mpsc::Sender<C>, AccountSyncError> {
         if tokio::runtime::Handle::try_current().is_err() {
             return Err(AccountSyncError::NoRuntime);
         }
-        let mut lanes = self.lanes.lock().await;
+        let mut lanes = lanes.lock().await;
         if self.closed.load(Ordering::Acquire) {
             return Err(AccountSyncError::Closed);
         }
         if let Some(lane) = lanes.get(&commitment) {
             return Ok(lane.commands.clone());
         }
-        let (commands, task) = lane::spawn(
-            self.config(),
-            commitment,
-            self.inner.clone(),
-            self.cancel.child_token(),
-        );
+        let (commands, task) = spawn(self.config(), self.cancel.child_token());
         lanes.insert(
             commitment,
             LaneHandle {
@@ -170,13 +224,16 @@ impl AccountSyncRuntime {
             return Ok(());
         }
         self.cancel.cancel();
-        let tasks: Vec<_> = self
+        let mut tasks: Vec<_> = self
             .lanes
             .lock()
             .await
             .drain()
             .map(|(_, lane)| lane.task)
             .collect();
+        let mut gpa_lanes = self.gpa_lanes.lock().await;
+        tasks.extend(gpa_lanes.drain().map(|(_, lane)| lane.task));
+        drop(gpa_lanes);
         let timeout = self.config().close_timeout;
         tokio::time::timeout(timeout, async {
             for task in tasks {
@@ -197,7 +254,103 @@ impl Drop for AccountSyncRuntime {
 
 #[cfg(test)]
 mod tests {
+    use std::pin::Pin;
+
+    use tokio_stream::{Stream, StreamExt, wrappers::TcpListenerStream};
+    use yellowstone_account_sync_proto::{
+        account_sync::yellowstone_account_sync_grpc_service_server::{
+            YellowstoneAccountSyncGrpcService, YellowstoneAccountSyncGrpcServiceServer,
+        },
+        geyser::{self, subscribe_update::UpdateOneof},
+    };
+
     use super::*;
+
+    type Updates =
+        Pin<Box<dyn Stream<Item = Result<geyser::SubscribeUpdate, tonic::Status>> + Send>>;
+
+    // Refuses any request with an owner entry. Sends one update per key request, then stays open.
+    struct RefusingService {
+        requests: mpsc::UnboundedSender<geyser::SubscribeRequest>,
+    }
+
+    #[tonic::async_trait]
+    impl YellowstoneAccountSyncGrpcService for RefusingService {
+        type SubscribeStream = Updates;
+
+        async fn subscribe(
+            &self,
+            request: tonic::Request<tonic::Streaming<geyser::SubscribeRequest>>,
+        ) -> Result<tonic::Response<Updates>, tonic::Status> {
+            let mut inbound = request.into_inner();
+            let first = inbound.message().await?.unwrap();
+            let _ = self.requests.send(first.clone());
+            if first.accounts.values().any(|entry| !entry.owner.is_empty()) {
+                return Err(tonic::Status::invalid_argument("owner filters refused"));
+            }
+            tokio::spawn(async move { while let Ok(Some(_)) = inbound.message().await {} });
+            let key = first.accounts["accounts"].account[0]
+                .parse::<Pubkey>()
+                .unwrap();
+            let update = geyser::SubscribeUpdate {
+                update_oneof: Some(UpdateOneof::Account(geyser::SubscribeUpdateAccount {
+                    account: Some(geyser::SubscribeUpdateAccountInfo {
+                        pubkey: key.to_bytes().to_vec(),
+                        owner: Pubkey::default().to_bytes().to_vec(),
+                        lamports: 5,
+                        ..Default::default()
+                    }),
+                    slot: 50,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            let updates = tokio_stream::iter([Ok(update)]).chain(tokio_stream::pending());
+            Ok(tonic::Response::new(Box::pin(updates)))
+        }
+    }
+
+    #[tokio::test]
+    async fn gpa_refusal_leaves_account_lane_and_cache_alone() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (requests_tx, mut requests) = mpsc::unbounded_channel();
+        let service = RefusingService {
+            requests: requests_tx,
+        };
+        let server = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(YellowstoneAccountSyncGrpcServiceServer::new(service))
+                .serve_with_incoming(TcpListenerStream::new(listener)),
+        );
+        let key = Pubkey::new_unique();
+        let config = AccountSyncConfig {
+            endpoint: format!("{address}"),
+            pinned_accounts: HashSet::from([key]),
+            gpa: Some(Default::default()),
+            ..Default::default()
+        };
+        let inner = Arc::new(SolanaRpcClient::new_mock("succeeds".into()));
+        let runtime = AccountSyncRuntime::new(config, inner);
+        let commitment = CommitmentConfig::confirmed();
+        let first = runtime.prepare(commitment, vec![key]).await.unwrap();
+        first.buffered.await.unwrap();
+        let account_request = requests.recv().await.unwrap();
+        assert_eq!(account_request.accounts.len(), 1);
+        assert!(account_request.accounts["accounts"].owner.is_empty());
+
+        let gpa_key = GpaKey::new(Pubkey::new_unique(), &[]).unwrap();
+        let (reply, _) = runtime.gpa_read(commitment, gpa_key).await.unwrap();
+        assert!(matches!(reply, GpaReply::Rpc));
+        let gpa_request = requests.recv().await.unwrap();
+        assert!(!gpa_request.accounts.contains_key("accounts"));
+
+        let mut again = runtime.prepare(commitment, vec![key]).await.unwrap();
+        assert!(again.buffered.try_recv().is_ok());
+        assert!(requests.try_recv().is_err());
+        runtime.close().await.unwrap();
+        server.abort();
+    }
 
     #[tokio::test]
     async fn close_before_start_is_idempotent() {
