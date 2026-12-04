@@ -100,33 +100,29 @@ impl AccountSyncRuntime {
             .is_some()
     }
 
-    /// Asks the gPA lane how to serve a program query. Waits up to `cache_miss_wait` for the stream.
+    /// Asks the gPA lane how to serve a program query. The lane answers at once.
     ///
     /// # Arguments
     /// * `commitment` - selects the gPA lane, which starts on first use.
     /// * `key` - the program query.
     ///
     /// # Returns
-    /// The lane's reply and its command sender, for `GpaCommand::Loaded`.
+    /// The lane's reply.
     ///
     /// # Errors
-    /// When the runtime is closed or the stream does not start in time.
+    /// When the runtime is closed or the lane stopped.
     pub async fn gpa_read(
         &self,
         commitment: CommitmentConfig,
         key: GpaKey,
-    ) -> Result<(GpaReply, mpsc::Sender<GpaCommand>), AccountSyncError> {
+    ) -> Result<GpaReply, AccountSyncError> {
         let commands = self.gpa_lane(commitment).await?;
         let (reply, reply_rx) = oneshot::channel();
         tokio::select! {
             _ = self.cancel.cancelled() => return Err(AccountSyncError::Closed),
             result = commands.send(GpaCommand::Read { key, reply }) => result.map_err(|_| AccountSyncError::ChannelClosed)?,
         }
-        let reply = tokio::time::timeout(self.cache_miss_wait(), reply_rx)
-            .await
-            .map_err(|_| AccountSyncError::ChannelClosed)?
-            .map_err(|_| AccountSyncError::ChannelClosed)?;
-        Ok((reply, commands))
+        reply_rx.await.map_err(|_| AccountSyncError::ChannelClosed)
     }
 
     /// Merges RPC-read mints or Clock into the gPA lane and returns the lane's values.
@@ -169,7 +165,7 @@ impl AccountSyncRuntime {
         commitment: CommitmentConfig,
     ) -> Result<mpsc::Sender<GpaCommand>, AccountSyncError> {
         self.get_or_spawn(&self.gpa_lanes, commitment, |config, cancel| {
-            gpa_lane::spawn(config, commitment, cancel)
+            gpa_lane::spawn(config, commitment, self.inner.clone(), cancel)
         })
         .await
     }
@@ -381,10 +377,13 @@ mod tests {
         assert!(account_request.accounts["accounts"].owner.is_empty());
 
         let gpa_key = GpaKey::new(Pubkey::new_unique(), &[]).unwrap();
-        let (reply, _) = runtime.gpa_read(commitment, gpa_key).await.unwrap();
+        let reply = runtime.gpa_read(commitment, gpa_key).await.unwrap();
         assert!(matches!(reply, GpaReply::Rpc));
+        // The gPA stream carries the owner filter and the Clock, never the pinned account.
         let gpa_request = requests.recv().await.unwrap();
-        assert!(!gpa_request.accounts.contains_key("accounts"));
+        assert!(gpa_request.accounts.contains_key("gpa_0"));
+        let watched = &gpa_request.accounts["accounts"].account;
+        assert_eq!(watched, &[crate::account_sync::gpa::CLOCK.to_string()]);
 
         let mut again = runtime.prepare(commitment, vec![key]).await.unwrap();
         assert!(again.buffered.try_recv().is_ok());

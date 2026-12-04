@@ -16,7 +16,7 @@ use solana_account_decoder_client_types::{
     UiAccount, UiAccountData, UiAccountEncoding, UiDataSliceConfig,
 };
 use solana_pubkey::Pubkey;
-use solana_rpc_client_api::filter::RpcFilterType;
+use solana_rpc_client_api::filter::{Memcmp, RpcFilterType};
 use spl_token_2022_interface::{
     extension::{
         BaseStateWithExtensions, StateWithExtensions, interest_bearing_mint::InterestBearingConfig,
@@ -92,11 +92,27 @@ impl GpaKey {
     }
 }
 
+/// Where a cached query is on its way to a full RPC load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GpaState {
+    /// Waits for the first stream update that came through the query's own owner filter.
+    Waiting,
+    /// Loads from RPC at `min_slot` or later, the slot of that update.
+    Seeding {
+        min_slot: u64,
+    },
+    /// RPC had not reached `min_slot`. The next stream update that completes it starts the load again.
+    Retry {
+        min_slot: u64,
+    },
+    Loaded,
+}
+
 /// The accounts of one cached query. Tombstones mark accounts that stopped matching.
 pub(super) struct GpaEntry {
     pub accounts: Cache<Arc<Account>>,
     pub created: Instant,
-    pub loaded: bool,
+    pub state: GpaState,
 }
 
 impl GpaEntry {
@@ -104,7 +120,7 @@ impl GpaEntry {
         Self {
             accounts: Cache::default(),
             created: Instant::now(),
-            loaded: false,
+            state: GpaState::Waiting,
         }
     }
 
@@ -155,6 +171,17 @@ fn normalize(filter: &RpcFilterType) -> Result<GpaFilter, &'static str> {
                 offset: memcmp.offset(),
                 bytes: bytes.into_owned(),
             })
+        }
+    }
+}
+
+/// Turns a decoded filter back into the filter RPC takes.
+pub(crate) fn rpc_filter(filter: &GpaFilter) -> RpcFilterType {
+    match filter {
+        GpaFilter::DataSize(size) => RpcFilterType::DataSize(*size),
+        GpaFilter::TokenAccountState => RpcFilterType::TokenAccountState,
+        GpaFilter::Memcmp { offset, bytes } => {
+            RpcFilterType::Memcmp(Memcmp::new_raw_bytes(*offset, bytes.clone()))
         }
     }
 }

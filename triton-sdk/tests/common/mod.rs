@@ -28,10 +28,14 @@ use triton_sdk::{
 const DEFAULT_ACCOUNT_SYNC_URL: &str = "http://127.0.0.1:11000";
 const ORACLE_TRIES: usize = 5;
 const MIN_SLOT_MARGIN: u64 = 100;
-const STREAM_SETTLE: Duration = Duration::from_secs(2);
+// How long a shape may wait for its first owner filter update, and how often the wait checks.
+const SEED_WAIT: Duration = Duration::from_secs(20);
+const SEED_POLL: Duration = Duration::from_millis(100);
 pub const DEFAULT_TTL: Duration = Duration::from_secs(60);
 // Shapes 03 and 13: these programs have 0 accounts on mainnet today.
 const EMPTY_ON_MAINNET: [&str; 2] = ["03_", "13_"];
+// Shapes whose owner filter got a matching update within a few seconds in every run.
+const MUST_SEED: [&str; 3] = ["10_", "14_", "15_"];
 
 pub type Accounts = Vec<(Pubkey, UiAccount)>;
 
@@ -161,15 +165,18 @@ async fn check_account_sync(endpoint: &str) {
 pub struct Sdk {
     pub client: RpcClient<Configured>,
     gpa_calls: Arc<AtomicUsize>,
+    gpa_done: Arc<AtomicUsize>,
 }
 
 impl Sdk {
     pub fn new(env: &Env, ttl: Duration) -> Self {
         let gpa_calls = Arc::new(AtomicUsize::new(0));
+        let gpa_done = Arc::new(AtomicUsize::new(0));
         let sender = CountingSender {
             inner: SolanaRpcClient::new(env.rpc_url.clone()),
             url: env.rpc_url.clone(),
             gpa_calls: gpa_calls.clone(),
+            gpa_done: gpa_done.clone(),
         };
         let inner = SolanaRpcClient::new_sender(
             sender,
@@ -182,7 +189,11 @@ impl Sdk {
                 ..Default::default()
             })
             .unwrap_or_else(|error| panic!("account-sync config should be valid: {error}"));
-        Self { client, gpa_calls }
+        Self {
+            client,
+            gpa_calls,
+            gpa_done,
+        }
     }
 
     /// Closes the client. The panic uses the error's fixed text, which holds no endpoint.
@@ -194,6 +205,11 @@ impl Sdk {
 
     pub fn gpa_calls(&self) -> usize {
         self.gpa_calls.load(Ordering::SeqCst)
+    }
+
+    // True when no RPC getProgramAccounts call is in flight.
+    fn gpa_idle(&self) -> bool {
+        self.gpa_done.load(Ordering::SeqCst) == self.gpa_calls()
     }
 
     pub async fn gpa(
@@ -211,15 +227,19 @@ struct CountingSender {
     inner: SolanaRpcClient,
     url: String,
     gpa_calls: Arc<AtomicUsize>,
+    gpa_done: Arc<AtomicUsize>,
 }
 
 #[async_trait]
 impl RpcSender for CountingSender {
     async fn send(&self, request: RpcRequest, params: Value) -> SenderResult<Value> {
-        if request == RpcRequest::GetProgramAccounts {
-            self.gpa_calls.fetch_add(1, Ordering::SeqCst);
+        if request != RpcRequest::GetProgramAccounts {
+            return self.inner.send(request, params).await;
         }
-        self.inner.send(request, params).await
+        self.gpa_calls.fetch_add(1, Ordering::SeqCst);
+        let result = self.inner.send(request, params).await;
+        self.gpa_done.fetch_add(1, Ordering::SeqCst);
+        result
     }
 
     fn get_transport_stats(&self) -> RpcTransportStats {
@@ -231,26 +251,96 @@ impl RpcSender for CountingSender {
     }
 }
 
-/// Loads the shape once, waits for the stream, then checks the cache against RPC.
+/// Checks the seed contract of a shape, then checks the SDK against RPC.
+///
+/// The first call goes to RPC. The first stream update through the shape's owner filter starts
+/// the seed load, and later calls make no RPC call. A shape with no such update within
+/// `SEED_WAIT` stays on RPC; then every call must still match RPC.
 ///
 /// # Errors
-/// Text naming the RPC call count when it is not 1, and any difference from RPC.
+/// Text naming a wrong RPC call count, and any difference from RPC.
 pub async fn check_shape(env: &Env, sdk: &Sdk, shape: &Shape) -> Result<(), String> {
+    if first_call_then_seed(env, sdk, shape).await? {
+        return check_hits(env, sdk, shape).await;
+    }
+    if MUST_SEED
+        .iter()
+        .any(|prefix| shape.name.starts_with(prefix))
+    {
+        return Err(format!("no seed in {SEED_WAIT:?}; this shape must seed"));
+    }
+    let count = compare_with_rpc(env, sdk, shape).await?;
+    check_count(shape, count)?;
+    println!(
+        "{}: no owner filter update in {SEED_WAIT:?}; every call went to RPC and matched",
+        shape.name
+    );
+    Ok(())
+}
+
+/// Checks a seeded shape against RPC and checks that no SDK call reached RPC.
+///
+/// # Errors
+/// Text naming the RPC calls the SDK made, and any difference from RPC.
+pub async fn check_hits(env: &Env, sdk: &Sdk, shape: &Shape) -> Result<(), String> {
+    let calls = sdk.gpa_calls();
+    let count = compare_with_rpc(env, sdk, shape).await?;
+    check_count(shape, count)?;
+    match sdk.gpa_calls() - calls {
+        0 => Ok(()),
+        extra => Err(format!(
+            "{extra} RPC getProgramAccounts calls after the seed (want 0)"
+        )),
+    }
+}
+
+/// Makes the first call, which must go to RPC, then waits up to `SEED_WAIT` for the seed load.
+///
+/// A probe call is made only while no RPC call is in flight. A probe that reaches RPC is a
+/// miss: the seed load returned, but the lane did not have it yet. A seed load can run more
+/// than once, because the lane retries it while RPC is behind the stream.
+///
+/// # Returns
+/// True when a probe is served from the cache, false when no seed load started.
+///
+/// # Errors
+/// When the first call is not one RPC call, or when a seed load started but the cache never
+/// served.
+pub async fn first_call_then_seed(env: &Env, sdk: &Sdk, shape: &Shape) -> Result<bool, String> {
+    let started = tokio::time::Instant::now();
+    let first = sdk.gpa_calls() + 1;
+    call(env, sdk, shape).await?;
+    if sdk.gpa_calls() != first {
+        return Err("the first call should make exactly one RPC call".into());
+    }
+    let mut misses = 0;
+    while started.elapsed() < SEED_WAIT {
+        let calls = sdk.gpa_calls();
+        if calls == first || !sdk.gpa_idle() {
+            tokio::time::sleep(SEED_POLL).await;
+            continue;
+        }
+        call(env, sdk, shape).await?;
+        if sdk.gpa_calls() == calls {
+            let loads = calls - first - misses;
+            let waited = started.elapsed();
+            println!("{}: seeded in {waited:?}, {loads} seed load(s)", shape.name);
+            return Ok(true);
+        }
+        misses += 1;
+    }
+    match sdk.gpa_calls() - first - misses {
+        0 => Ok(false),
+        _ => Err("a seed load started but the cache never served the shape".into()),
+    }
+}
+
+async fn call(env: &Env, sdk: &Sdk, shape: &Shape) -> Result<(), String> {
     let config = env.live_config(&shape.config).await?;
     sdk.gpa(shape, &config)
         .await
-        .map_err(|error| env.redact(error))?;
-    tokio::time::sleep(STREAM_SETTLE).await;
-    let compared = compare_with_rpc(env, sdk, shape)
-        .await
-        .and_then(|count| check_count(shape, count));
-    match (compared, sdk.gpa_calls()) {
-        (Ok(()), 1) => Ok(()),
-        (compared, calls) => Err(format!(
-            "RPC getProgramAccounts calls: {calls} (want 1); RPC match: {}",
-            compared.err().unwrap_or("ok".into())
-        )),
-    }
+        .map(drop)
+        .map_err(|error| env.redact(error))
 }
 
 /// Reads RPC, then the SDK, then RPC again, and retries a few times on a difference.

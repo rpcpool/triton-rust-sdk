@@ -1,6 +1,5 @@
 use std::{collections::HashMap, ops::Deref, sync::Arc, time::Duration};
 
-use serde_json::json;
 use solana_account::Account;
 use solana_account_decoder::parse_account_data::SplTokenAdditionalDataV2;
 use solana_account_decoder_client_types::{UiAccount, UiAccountEncoding};
@@ -12,14 +11,14 @@ use solana_rpc_client_api::{
     config::RpcProgramAccountsConfig,
     custom_error::JSON_RPC_SERVER_ERROR_MIN_CONTEXT_SLOT_NOT_REACHED,
     request::{RpcError, RpcRequest, RpcResponseErrorData},
-    response::{OptionalContext, Response, RpcKeyedAccount, RpcResponseContext, RpcResult},
+    response::{Response, RpcResponseContext, RpcResult},
 };
 
 use crate::account_sync::runtime::PreparedRead;
 use crate::account_sync::{
     cache::CachedAccount,
     gpa::{self, GpaKey},
-    gpa_lane::{Extras, GpaCommand, GpaReply, ProgramAccounts},
+    gpa_lane::{Extras, GpaReply, ProgramAccounts},
     lane::Command,
 };
 use crate::{
@@ -318,57 +317,16 @@ impl RpcClient<Configured> {
         let filters = config.filters.as_deref().unwrap_or_default();
         let key = GpaKey::new(*program, filters).ok()?;
         let commitment = self.gpa_commitment(config);
-        let (reply, commands) = self
+        let reply = self
             .mode
             .account_sync
-            .gpa_read(commitment, key.clone())
+            .gpa_read(commitment, key)
             .await
             .ok()?;
-        let seed = GpaSeed {
-            program,
-            config,
-            commitment,
-            key,
-            commands: &commands,
-        };
         match reply {
             GpaReply::Hit { accounts, slot } => Some(hit_answer(config, accounts, slot)),
-            GpaReply::Load { session } => Some(self.load_program_accounts(seed, session).await),
             GpaReply::Rpc => None,
         }
-    }
-
-    // Loads full data with the context slot, then hands the accounts to the lane.
-    async fn load_program_accounts(
-        &self,
-        seed: GpaSeed<'_>,
-        session: u64,
-    ) -> ClientResult<ProgramAccounts> {
-        let mut config = seed.config.clone();
-        config.account_config.encoding = Some(UiAccountEncoding::Base64);
-        config.account_config.data_slice = None;
-        config.account_config.commitment = Some(seed.commitment);
-        config.with_context = Some(true);
-        let response: OptionalContext<Vec<RpcKeyedAccount>> = self
-            .inner
-            .send(
-                RpcRequest::GetProgramAccounts,
-                json!([seed.program.to_string(), config]),
-            )
-            .await?;
-        let (slot, keyed) = match response {
-            OptionalContext::Context(response) => (response.context.slot, response.value),
-            OptionalContext::NoContext(value) => (0, value),
-        };
-        let accounts = decode_keyed(keyed)?;
-        let loaded = GpaCommand::Loaded {
-            session,
-            key: seed.key,
-            accounts: accounts.clone(),
-            slot,
-        };
-        let _ = seed.commands.send(loaded).await;
-        Ok(accounts)
     }
 
     // Token data of the answer's mints, with mints and the Clock from the gPA lane.
@@ -411,14 +369,6 @@ impl RpcClient<Configured> {
     }
 }
 
-struct GpaSeed<'a> {
-    program: &'a Pubkey,
-    config: &'a RpcProgramAccountsConfig,
-    commitment: CommitmentConfig,
-    key: GpaKey,
-    commands: &'a tokio::sync::mpsc::Sender<GpaCommand>,
-}
-
 // Sorts by pubkey bytes unless the caller set `sortResults: false`, as RPC does.
 fn hit_answer(
     config: &RpcProgramAccountsConfig,
@@ -444,17 +394,6 @@ fn check_min_context_slot(config: &RpcProgramAccountsConfig, slot: u64) -> Clien
         )),
         _ => Ok(()),
     }
-}
-
-fn decode_keyed(keyed: Vec<RpcKeyedAccount>) -> ClientResult<ProgramAccounts> {
-    keyed
-        .into_iter()
-        .map(|keyed| {
-            let account = Arc::new(keyed.account.to_account()?);
-            Some((keyed.pubkey.parse().ok()?, account))
-        })
-        .collect::<Option<_>>()
-        .ok_or_else(|| RpcError::ParseError("program account".into()).into())
 }
 
 fn buffered_multiple(values: Vec<CachedAccount>) -> Option<Response<Vec<Option<Account>>>> {
@@ -501,6 +440,7 @@ impl<Mode> Deref for RpcClient<Mode> {
 mod tests {
     use super::*;
     use crate::account_sync::gpa::tests::{extended_mint, mint_account, token_account};
+    use serde_json::json;
     use solana_account_decoder::encode_ui_account;
     use solana_account_decoder_client_types::{UiAccountData, UiAccountEncoding::Base64};
     use solana_client::nonblocking::rpc_client::Mocks;
