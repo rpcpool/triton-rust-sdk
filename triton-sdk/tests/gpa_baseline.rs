@@ -5,10 +5,11 @@ mod common;
 
 use std::time::Duration;
 
-use common::{DEFAULT_TTL, Env, Sdk};
+use common::{DEFAULT_TTL, Env, Sdk, Shape};
 use solana_account_decoder_client_types::UiAccountEncoding;
 use solana_client::{
     client_error::ClientErrorKind,
+    rpc_config::{RpcAccountInfoConfig, RpcProgramAccountsConfig},
     rpc_custom_error::JSON_RPC_SERVER_ERROR_MIN_CONTEXT_SLOT_NOT_REACHED,
     rpc_filter::{Memcmp, RpcFilterType},
     rpc_request::RpcError,
@@ -16,6 +17,10 @@ use solana_client::{
 use triton_sdk::{CommitmentConfig, Pubkey};
 
 const JITO_POOL_AUTHORITY: &str = "6iQKfEyhr3bZMotVkW6beNZz5CPAkiwvgV2CTje9pVSS";
+// A Token-2022 mint with a ScaledUiAmountConfig multiplier above 1, and its multiplier authority.
+const SCALED_MINT: &str = "Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh";
+const SCALED_MINT_AUTHORITY: &str = "S7vYFFWH6BjJyEsdrPQpqpYTqLTrPRK6KW3VwsJuRaS";
+const TOKEN_2022: &str = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
 
 #[tokio::test]
 async fn baseline_shapes_are_served_from_cache_and_match_rpc() {
@@ -52,6 +57,33 @@ async fn sliced_load_serves_the_full_query_without_rpc() {
         panic!("full query after a sliced load: {reason}");
     }
     assert_eq!(sdk.gpa_calls(), 1);
+    sdk.close().await;
+}
+
+#[tokio::test]
+async fn json_parsed_scaled_ui_amount_mint_is_served_from_cache() {
+    let env = Env::load().await;
+    let key = |text: &str| text.parse::<Pubkey>().unwrap().to_bytes().to_vec();
+    let shape = Shape {
+        name: "json_parsed_scaled_ui_amount_holder".into(),
+        program: TOKEN_2022.parse().unwrap(),
+        config: RpcProgramAccountsConfig {
+            filters: Some(vec![
+                RpcFilterType::Memcmp(Memcmp::new_raw_bytes(0, key(SCALED_MINT))),
+                RpcFilterType::Memcmp(Memcmp::new_raw_bytes(32, key(SCALED_MINT_AUTHORITY))),
+            ]),
+            account_config: RpcAccountInfoConfig {
+                encoding: Some(UiAccountEncoding::JsonParsed),
+                commitment: Some(CommitmentConfig::confirmed()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    };
+    let sdk = Sdk::new(&env, DEFAULT_TTL);
+    if let Err(reason) = common::check_shape(&env, &sdk, &shape).await {
+        panic!("{}: {reason}", shape.name);
+    }
     sdk.close().await;
 }
 

@@ -2,6 +2,7 @@ use std::{collections::HashMap, ops::Deref, sync::Arc, time::Duration};
 
 use serde_json::json;
 use solana_account::Account;
+use solana_account_decoder::parse_account_data::SplTokenAdditionalDataV2;
 use solana_account_decoder_client_types::{UiAccount, UiAccountEncoding};
 use solana_client::nonblocking::rpc_client::RpcClient as SolanaRpcClient;
 use solana_commitment_config::CommitmentConfig;
@@ -264,22 +265,38 @@ impl RpcClient<Configured> {
                 .await;
         };
         let accounts = result?;
+        match self.ui_answer(pubkey, &config, &accounts).await {
+            Some(answer) => Ok(answer),
+            None => {
+                self.inner
+                    .get_program_ui_accounts_with_config(pubkey, config)
+                    .await
+            }
+        }
+    }
+
+    // Encodes cached accounts as RPC would. Returns `None` when the call must go to RPC.
+    async fn ui_answer(
+        &self,
+        program: &Pubkey,
+        config: &RpcProgramAccountsConfig,
+        accounts: &ProgramAccounts,
+    ) -> Option<Vec<(Pubkey, UiAccount)>> {
         let encoding = config
             .account_config
             .encoding
             .unwrap_or(UiAccountEncoding::Binary);
-        let commitment = self.gpa_commitment(&config);
-        let mints = self
-            .answer_mints(pubkey, &accounts, encoding, commitment)
-            .await;
         let slice = config.account_config.data_slice;
-        if gpa::needs_rpc(&accounts, encoding, slice, &mints) {
-            return self
-                .inner
-                .get_program_ui_accounts_with_config(pubkey, config)
-                .await;
+        if gpa::needs_rpc(accounts, encoding, slice) {
+            return None;
         }
-        Ok(gpa::encode_answer(&accounts, encoding, slice, &mints))
+        if encoding != UiAccountEncoding::JsonParsed || !gpa::is_token_program(program) {
+            return Some(gpa::encode_answer(accounts, encoding, slice));
+        }
+        let mints = self
+            .mint_data(accounts, self.gpa_commitment(config))
+            .await?;
+        Some(gpa::encode_parsed_token_answer(accounts, &mints))
     }
 
     fn gpa_commitment(&self, config: &RpcProgramAccountsConfig) -> CommitmentConfig {
@@ -356,29 +373,39 @@ impl RpcClient<Configured> {
         Ok(accounts)
     }
 
-    // jsonParsed token accounts need their mints, read in batches through the account cache.
-    async fn answer_mints(
+    // Token data of the answer's mints, read in batches through the account cache.
+    // Returns `None` when a mint or Clock read fails. Absent mints are left out, as RPC does.
+    async fn mint_data(
         &self,
-        program: &Pubkey,
         accounts: &ProgramAccounts,
-        encoding: UiAccountEncoding,
         commitment: CommitmentConfig,
-    ) -> HashMap<Pubkey, Account> {
+    ) -> Option<HashMap<Pubkey, SplTokenAdditionalDataV2>> {
         let mut mints = HashMap::new();
-        if encoding != UiAccountEncoding::JsonParsed || !gpa::is_token_program(program) {
-            return mints;
-        }
         for chunk in gpa::unique_mints(accounts).chunks(MAX_MULTIPLE_ACCOUNTS) {
-            let Ok(response) = self
+            let response = self
                 .get_multiple_accounts_with_commitment(chunk, commitment)
                 .await
-            else {
-                continue;
-            };
+                .ok()?;
             let found = chunk.iter().zip(response.value);
             mints.extend(found.filter_map(|(mint, account)| Some((*mint, account?))));
         }
-        mints
+        // Only interest-bearing and scaled-amount mints use the time, so 0 is never read.
+        let unix_timestamp = if gpa::needs_clock(&mints) {
+            self.clock_timestamp(commitment).await?
+        } else {
+            0
+        };
+        Some(gpa::mint_data(&mints, unix_timestamp))
+    }
+
+    // Reads the Clock through the account cache, which keeps it subscribed while it is used.
+    async fn clock_timestamp(&self, commitment: CommitmentConfig) -> Option<i64> {
+        let clock = self
+            .get_account_with_commitment(&gpa::CLOCK, commitment)
+            .await
+            .ok()?
+            .value?;
+        gpa::clock_timestamp(&clock.data)
     }
 }
 
@@ -458,9 +485,21 @@ impl<Mode> Deref for RpcClient<Mode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::account_sync::gpa::tests::{extended_mint, mint_account, token_account};
+    use solana_account_decoder_client_types::UiAccountData;
+    use solana_rpc_client_api::config::RpcAccountInfoConfig;
+    use spl_token_2022_interface::extension::ExtensionType;
+
+    const TOKEN_2022: Pubkey =
+        Pubkey::from_str_const("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
 
     fn configured(keys: &[Pubkey]) -> RpcClient<Configured> {
-        RpcClient::from_inner(SolanaRpcClient::new_mock("succeeds".into()))
+        mock_configured("succeeds", keys)
+    }
+
+    // "fails" makes every mock RPC call return an error.
+    fn mock_configured(mock: &str, keys: &[Pubkey]) -> RpcClient<Configured> {
+        RpcClient::from_inner(SolanaRpcClient::new_mock(mock.into()))
             .with_account_sync(AccountSyncConfig {
                 endpoint: "http://127.0.0.1:9".into(),
                 pinned_accounts: keys.iter().copied().collect(),
@@ -705,6 +744,75 @@ mod tests {
         assert_eq!(response.value.len(), 3);
         assert_eq!(response.value[0], response.value[2]);
         assert!(response.value[1].is_none());
+    }
+
+    fn json_parsed() -> RpcProgramAccountsConfig {
+        RpcProgramAccountsConfig {
+            account_config: RpcAccountInfoConfig {
+                encoding: Some(UiAccountEncoding::JsonParsed),
+                commitment: Some(CommitmentConfig::finalized()),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn json_parsed_mint_read_error_goes_to_rpc() {
+        let client = mock_configured("fails", &[]);
+        let accounts = vec![(
+            Pubkey::new_unique(),
+            Arc::new(token_account(Pubkey::new_unique(), 1)),
+        )];
+        let answer = client
+            .ui_answer(&TOKEN_2022, &json_parsed(), &accounts)
+            .await;
+        assert!(answer.is_none());
+        client.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn json_parsed_absent_mint_leaves_the_account_out() {
+        let client = configured(&[]);
+        let accounts = vec![(
+            Pubkey::new_unique(),
+            Arc::new(token_account(Pubkey::new_unique(), 1)),
+        )];
+        let answer = client
+            .ui_answer(&TOKEN_2022, &json_parsed(), &accounts)
+            .await;
+        assert_eq!(answer.map(|answer| answer.len()), Some(0));
+        client.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn json_parsed_scaled_mint_uses_the_cached_clock() {
+        let mint = Pubkey::new_unique();
+        let client = configured(&[mint, gpa::CLOCK]);
+        let data = extended_mint(3, ExtensionType::ScaledUiAmount);
+        seed(&client, mint, Some(mint_account(data)), 12).await;
+        let accounts = vec![(Pubkey::new_unique(), Arc::new(token_account(mint, 1_500)))];
+        // The mock RPC has no Clock account, so the call goes to RPC.
+        let answer = client
+            .ui_answer(&TOKEN_2022, &json_parsed(), &accounts)
+            .await;
+        assert!(answer.is_none());
+        let mut clock = vec![0; 40];
+        clock[32..].copy_from_slice(&1i64.to_le_bytes());
+        let clock = Account {
+            lamports: 1,
+            data: clock,
+            ..Default::default()
+        };
+        seed(&client, gpa::CLOCK, Some(clock), 12).await;
+        let answer = client
+            .ui_answer(&TOKEN_2022, &json_parsed(), &accounts)
+            .await;
+        let UiAccountData::Json(parsed) = &answer.unwrap()[0].1.data else {
+            panic!("want parsed token account");
+        };
+        assert_eq!(parsed.parsed["info"]["tokenAmount"]["uiAmountString"], "3");
+        client.close().await.unwrap();
     }
 
     #[tokio::test]

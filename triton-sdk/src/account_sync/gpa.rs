@@ -9,9 +9,12 @@ use solana_account::Account;
 use solana_account_decoder::{
     encode_ui_account,
     parse_account_data::{AccountAdditionalDataV3, SplTokenAdditionalDataV2},
+    parse_sysvar::{SysvarAccountType, parse_sysvar},
     parse_token::get_token_account_mint,
 };
-use solana_account_decoder_client_types::{UiAccount, UiAccountEncoding, UiDataSliceConfig};
+use solana_account_decoder_client_types::{
+    UiAccount, UiAccountData, UiAccountEncoding, UiDataSliceConfig,
+};
 use solana_pubkey::Pubkey;
 use solana_rpc_client_api::filter::RpcFilterType;
 use spl_token_2022_interface::{
@@ -38,6 +41,8 @@ const MULTISIG_LEN: usize = 355;
 const TOKEN_STATE_OFFSET: usize = 108;
 const TOKEN_ACCOUNT_TYPE: u8 = 2;
 const MAX_BASE58_BYTES: usize = 128;
+pub(crate) const CLOCK: Pubkey =
+    Pubkey::from_str_const("SysvarC1ock11111111111111111111111111111111");
 
 /// One filter with memcmp bytes decoded, so equal queries give equal keys.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -215,10 +220,53 @@ pub(crate) fn token_mint(data: &[u8]) -> Option<Pubkey> {
     get_token_account_mint(data)
 }
 
-/// Returns the decimals of a mint account, with or without Token-2022 extensions.
-pub(crate) fn mint_decimals(data: &[u8]) -> Option<u8> {
+/// Builds the token data RPC passes to the parser for one mint, as Agave's
+/// `get_additional_mint_data` does.
+///
+/// # Arguments
+/// * `data` - the mint account data, with or without Token-2022 extensions.
+/// * `unix_timestamp` - the Clock time, used by interest-bearing and scaled-amount mints.
+///
+/// # Returns
+/// The decimals and UI amount configs, or `None` when the data is not a mint.
+pub(crate) fn additional_mint_data(
+    data: &[u8],
+    unix_timestamp: i64,
+) -> Option<SplTokenAdditionalDataV2> {
     let mint = StateWithExtensions::<Mint>::unpack(data).ok()?;
-    Some(mint.base.decimals)
+    let interest_bearing_config = mint.get_extension::<InterestBearingConfig>().ok();
+    let scaled_ui_amount_config = mint.get_extension::<ScaledUiAmountConfig>().ok();
+    Some(SplTokenAdditionalDataV2 {
+        decimals: mint.base.decimals,
+        interest_bearing_config: interest_bearing_config.map(|config| (*config, unix_timestamp)),
+        scaled_ui_amount_config: scaled_ui_amount_config.map(|config| (*config, unix_timestamp)),
+    })
+}
+
+/// Builds the token data of every mint that unpacks; RPC leaves the others out too.
+pub(crate) fn mint_data(
+    mints: &HashMap<Pubkey, Account>,
+    unix_timestamp: i64,
+) -> HashMap<Pubkey, SplTokenAdditionalDataV2> {
+    mints
+        .iter()
+        .filter_map(|(key, mint)| Some((*key, additional_mint_data(&mint.data, unix_timestamp)?)))
+        .collect()
+}
+
+/// Returns true when a mint's UI amount depends on the Clock time.
+pub(crate) fn needs_clock(mints: &HashMap<Pubkey, Account>) -> bool {
+    mints
+        .values()
+        .any(|mint| has_ui_amount_extension(&mint.data))
+}
+
+/// Returns the `unix_timestamp` of Clock sysvar data.
+pub(crate) fn clock_timestamp(data: &[u8]) -> Option<i64> {
+    match parse_sysvar(data, &CLOCK).ok()? {
+        SysvarAccountType::Clock(clock) => Some(clock.unix_timestamp),
+        _ => None,
+    }
 }
 
 /// Returns the distinct mints of the token accounts in `accounts`.
@@ -236,24 +284,18 @@ pub(crate) fn unique_mints(accounts: &[(Pubkey, Arc<Account>)]) -> Vec<Pubkey> {
 /// * `accounts` - the cached answer.
 /// * `encoding` - the requested encoding.
 /// * `data_slice` - the requested data slice, if any.
-/// * `mints` - the mint accounts of the answer's token accounts.
 ///
 /// # Returns
-/// True for base58 data over 128 bytes (RPC returns an error), or a jsonParsed mint whose
-/// UI amount depends on the clock.
+/// True for base58 data over 128 bytes, where RPC returns an error.
 pub(crate) fn needs_rpc(
     accounts: &[(Pubkey, Arc<Account>)],
     encoding: UiAccountEncoding,
     data_slice: Option<UiDataSliceConfig>,
-    mints: &HashMap<Pubkey, Account>,
 ) -> bool {
     match encoding {
         UiAccountEncoding::Binary | UiAccountEncoding::Base58 => accounts
             .iter()
             .any(|(_, account)| sliced_len(account.data.len(), data_slice) > MAX_BASE58_BYTES),
-        UiAccountEncoding::JsonParsed => mints
-            .values()
-            .any(|mint| has_ui_amount_extension(&mint.data)),
         _ => false,
     }
 }
@@ -278,41 +320,59 @@ fn has_ui_amount_extension(data: &[u8]) -> bool {
 /// * `accounts` - the full accounts of the query.
 /// * `encoding` - the requested encoding.
 /// * `data_slice` - the requested data slice, if any.
-/// * `mints` - mint accounts by mint, used for jsonParsed token accounts.
 ///
 /// # Returns
-/// The accounts as RPC returns them.
+/// The accounts as RPC returns them for every query but jsonParsed on a token program.
 pub(crate) fn encode_answer(
     accounts: &[(Pubkey, Arc<Account>)],
     encoding: UiAccountEncoding,
     data_slice: Option<UiDataSliceConfig>,
-    mints: &HashMap<Pubkey, Account>,
 ) -> Vec<(Pubkey, UiAccount)> {
     accounts
         .iter()
         .map(|(key, account)| {
-            let extra = token_data(account, mints);
-            let ui = encode_ui_account(key, account.as_ref(), encoding, extra, data_slice);
+            let ui = encode_ui_account(key, account.as_ref(), encoding, None, data_slice);
             (*key, ui)
         })
         .collect()
 }
 
-fn token_data(
-    account: &Account,
-    mints: &HashMap<Pubkey, Account>,
-) -> Option<AccountAdditionalDataV3> {
-    let mint = mints.get(&token_mint(&account.data)?)?;
-    let decimals = mint_decimals(&mint.data)?;
-    Some(AccountAdditionalDataV3 {
-        spl_token_additional_data: Some(SplTokenAdditionalDataV2::with_decimals(decimals)),
-    })
+/// Encodes token program accounts as jsonParsed, as Agave's `get_parsed_token_accounts` does.
+///
+/// # Arguments
+/// * `accounts` - the full accounts of the query.
+/// * `mints` - token data by mint, from [`mint_data`].
+///
+/// # Returns
+/// The parsed accounts. Accounts that do not parse, such as those with no mint data, are left out.
+pub(crate) fn encode_parsed_token_answer(
+    accounts: &[(Pubkey, Arc<Account>)],
+    mints: &HashMap<Pubkey, SplTokenAdditionalDataV2>,
+) -> Vec<(Pubkey, UiAccount)> {
+    accounts
+        .iter()
+        .filter_map(|(key, account)| {
+            let extra = token_mint(&account.data)
+                .and_then(|mint| mints.get(&mint).copied())
+                .map(|data| AccountAdditionalDataV3 {
+                    spl_token_additional_data: Some(data),
+                });
+            let ui = encode_ui_account(
+                key,
+                account.as_ref(),
+                UiAccountEncoding::JsonParsed,
+                extra,
+                None,
+            );
+            matches!(ui.data, UiAccountData::Json(_)).then_some((*key, ui))
+        })
+        .collect()
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use solana_account_decoder_client_types::UiAccountData;
+    use solana_account_decoder::parse_token::token_amount_to_ui_amount_v3;
     use solana_rpc_client_api::{
         config::RpcProgramAccountsConfig,
         filter::{Memcmp, MemcmpEncodedBytes},
@@ -460,21 +520,11 @@ mod tests {
             length: 2,
         };
         let accounts = [(key, Arc::new(account))];
-        let answer = encode_answer(
-            &accounts,
-            UiAccountEncoding::Base64,
-            Some(slice),
-            &HashMap::new(),
-        );
+        let answer = encode_answer(&accounts, UiAccountEncoding::Base64, Some(slice));
         assert_eq!(answer[0].0, key);
         assert_eq!(answer[0].1.data.decode(), Some(vec![2, 3]));
         assert_eq!(answer[0].1.space, Some(4));
-        let answer = encode_answer(
-            &accounts,
-            UiAccountEncoding::Base64Zstd,
-            None,
-            &HashMap::new(),
-        );
+        let answer = encode_answer(&accounts, UiAccountEncoding::Base64Zstd, None);
         assert!(matches!(
             answer[0].1.data,
             UiAccountData::Binary(_, UiAccountEncoding::Base64Zstd)
@@ -510,7 +560,7 @@ mod tests {
         assert_eq!(token_mint(&data), Some(mint));
         let mint_data = extended_mint(3, ExtensionType::MintCloseAuthority);
         assert!(mint_data.len() > 82);
-        assert_eq!(mint_decimals(&mint_data), Some(3));
+        assert_eq!(additional_mint_data(&mint_data, 0).unwrap().decimals, 3);
         let account = Account {
             lamports: 1,
             data,
@@ -521,7 +571,62 @@ mod tests {
     }
 
     #[test]
-    fn needs_rpc_for_large_base58_data_and_clock_dependent_mints() {
+    fn json_parsed_ui_amount_mints_match_the_decoder_at_the_clock_time() {
+        const YEAR: i64 = 31_556_736;
+        for extension in [
+            ExtensionType::ScaledUiAmount,
+            ExtensionType::InterestBearingConfig,
+        ] {
+            let mint = Pubkey::new_unique();
+            let data = extended_mint(3, extension);
+            let mints = HashMap::from([(mint, mint_account(data.clone()))]);
+            assert!(needs_clock(&mints));
+            let parsed = parsed_amount(token_account(mint, 1_500), &mint_data(&mints, YEAR));
+            let state = StateWithExtensions::<Mint>::unpack(&data).unwrap();
+            let expected = SplTokenAdditionalDataV2 {
+                decimals: 3,
+                interest_bearing_config: state
+                    .get_extension::<InterestBearingConfig>()
+                    .ok()
+                    .map(|config| (*config, YEAR)),
+                scaled_ui_amount_config: state
+                    .get_extension::<ScaledUiAmountConfig>()
+                    .ok()
+                    .map(|config| (*config, YEAR)),
+            };
+            let expected = token_amount_to_ui_amount_v3(1_500, &expected);
+            assert_eq!(parsed, serde_json::to_value(&expected).unwrap());
+            assert_ne!(parsed["uiAmountString"], "1.5", "{extension:?}");
+        }
+    }
+
+    #[test]
+    fn json_parsed_token_account_without_mint_data_is_left_out() {
+        let mint = Pubkey::new_unique();
+        let data = extended_mint(3, ExtensionType::MintCloseAuthority);
+        let accounts = [
+            (Pubkey::new_unique(), Arc::new(token_account(mint, 1))),
+            (mint, Arc::new(mint_account(data))),
+        ];
+        let garbage = HashMap::from([(mint, mint_account(vec![1, 2, 3]))]);
+        for mints in [HashMap::new(), mint_data(&garbage, 0)] {
+            let answer = encode_parsed_token_answer(&accounts, &mints);
+            assert_eq!(answer.len(), 1);
+            assert_eq!(answer[0].0, mint);
+            assert!(matches!(answer[0].1.data, UiAccountData::Json(_)));
+        }
+    }
+
+    #[test]
+    fn clock_timestamp_reads_the_clock_sysvar() {
+        let mut data = vec![0; 40];
+        data[32..].copy_from_slice(&1_234i64.to_le_bytes());
+        assert_eq!(clock_timestamp(&data), Some(1_234));
+        assert_eq!(clock_timestamp(&data[..39]), None);
+    }
+
+    #[test]
+    fn needs_rpc_for_large_base58_data() {
         let account = |len| {
             let data = vec![0; len];
             (
@@ -532,52 +637,23 @@ mod tests {
                 }),
             )
         };
-        let none = HashMap::new();
         let small = [account(128)];
         let large = [account(129)];
         let slice = UiDataSliceConfig {
             offset: 1,
             length: 200,
         };
-        assert!(!needs_rpc(&small, UiAccountEncoding::Base58, None, &none));
-        assert!(needs_rpc(&large, UiAccountEncoding::Binary, None, &none));
-        assert!(needs_rpc(&large, UiAccountEncoding::Base58, None, &none));
-        assert!(!needs_rpc(
-            &large,
-            UiAccountEncoding::Base58,
-            Some(slice),
-            &none
-        ));
-        assert!(!needs_rpc(&large, UiAccountEncoding::Base64, None, &none));
-        let mint = |extension| {
-            let data = extended_mint(6, extension);
-            HashMap::from([(
-                Pubkey::new_unique(),
-                Account {
-                    data,
-                    ..Default::default()
-                },
-            )])
-        };
-        let json = UiAccountEncoding::JsonParsed;
-        assert!(!needs_rpc(
-            &small,
-            json,
-            None,
-            &mint(ExtensionType::MintCloseAuthority)
-        ));
-        assert!(needs_rpc(
-            &small,
-            json,
-            None,
-            &mint(ExtensionType::ScaledUiAmount)
-        ));
-        assert!(needs_rpc(
-            &small,
-            json,
-            None,
-            &mint(ExtensionType::InterestBearingConfig)
-        ));
+        assert!(!needs_rpc(&small, UiAccountEncoding::Base58, None));
+        assert!(needs_rpc(&large, UiAccountEncoding::Binary, None));
+        assert!(needs_rpc(&large, UiAccountEncoding::Base58, None));
+        assert!(!needs_rpc(&large, UiAccountEncoding::Base58, Some(slice)));
+        assert!(!needs_rpc(&large, UiAccountEncoding::Base64, None));
+        assert!(!needs_rpc(&large, UiAccountEncoding::JsonParsed, None));
+        let plain = extended_mint(6, ExtensionType::MintCloseAuthority);
+        assert!(!needs_clock(&HashMap::from([(
+            Pubkey::new_unique(),
+            mint_account(plain)
+        )])));
     }
 
     #[test]
@@ -600,26 +676,42 @@ mod tests {
         assert_eq!(unique_mints(&accounts), vec![mint]);
     }
 
-    fn assert_json_amount(account: Account, mint: Pubkey, mint_data: Vec<u8>) {
-        let mints = HashMap::from([(
-            mint,
-            Account {
-                data: mint_data,
-                ..Default::default()
-            },
-        )]);
-        let answer = encode_answer(
-            &[(Pubkey::new_unique(), Arc::new(account))],
-            UiAccountEncoding::JsonParsed,
-            None,
-            &mints,
-        );
+    fn assert_json_amount(account: Account, mint: Pubkey, data: Vec<u8>) {
+        let mints = HashMap::from([(mint, mint_account(data))]);
+        let amount = parsed_amount(account, &mint_data(&mints, 0));
+        assert_eq!(amount["decimals"], 3);
+        assert_eq!(amount["uiAmountString"], "1.5");
+    }
+
+    // Returns the parsed `tokenAmount` of one token account.
+    pub(crate) fn parsed_amount(
+        account: Account,
+        mints: &HashMap<Pubkey, SplTokenAdditionalDataV2>,
+    ) -> serde_json::Value {
+        let answer =
+            encode_parsed_token_answer(&[(Pubkey::new_unique(), Arc::new(account))], mints);
         let UiAccountData::Json(parsed) = &answer[0].1.data else {
             panic!("want parsed token account");
         };
-        let amount = &parsed.parsed["info"]["tokenAmount"];
-        assert_eq!(amount["decimals"], 3);
-        assert_eq!(amount["uiAmountString"], "1.5");
+        parsed.parsed["info"]["tokenAmount"].clone()
+    }
+
+    pub(crate) fn mint_account(data: Vec<u8>) -> Account {
+        Account {
+            lamports: 1,
+            data,
+            owner: TOKEN_PROGRAM_IDS[1],
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn token_account(mint: Pubkey, amount: u64) -> Account {
+        Account {
+            lamports: 1,
+            data: extended_token_account(mint, amount),
+            owner: TOKEN_PROGRAM_IDS[1],
+            ..Default::default()
+        }
     }
 
     fn extended_token_account(mint: Pubkey, amount: u64) -> Vec<u8> {
@@ -637,16 +729,21 @@ mod tests {
         data
     }
 
-    fn extended_mint(decimals: u8, extension: ExtensionType) -> Vec<u8> {
+    // Scaled mints multiply by 2; interest-bearing mints earn 10% a year from time 0.
+    pub(crate) fn extended_mint(decimals: u8, extension: ExtensionType) -> Vec<u8> {
         let len = ExtensionType::try_calculate_account_len::<Mint>(&[extension]).unwrap();
         let mut data = vec![0; len];
         let mut mint = StateWithExtensionsMut::<Mint>::unpack_uninitialized(&mut data).unwrap();
         match extension {
             ExtensionType::ScaledUiAmount => {
-                drop(mint.init_extension::<ScaledUiAmountConfig>(true))
+                let config = mint.init_extension::<ScaledUiAmountConfig>(true).unwrap();
+                config.multiplier = 2.0.into();
+                config.new_multiplier = 2.0.into();
             }
             ExtensionType::InterestBearingConfig => {
-                drop(mint.init_extension::<InterestBearingConfig>(true))
+                let config = mint.init_extension::<InterestBearingConfig>(true).unwrap();
+                config.pre_update_average_rate = 1_000.into();
+                config.current_rate = 1_000.into();
             }
             _ => drop(mint.init_extension::<MintCloseAuthority>(true)),
         }
