@@ -19,7 +19,7 @@ use crate::account_sync::runtime::PreparedRead;
 use crate::account_sync::{
     cache::CachedAccount,
     gpa::{self, GpaKey},
-    gpa_lane::{GpaCommand, GpaReply, ProgramAccounts},
+    gpa_lane::{Extras, GpaCommand, GpaReply, ProgramAccounts},
     lane::Command,
 };
 use crate::{
@@ -332,9 +332,7 @@ impl RpcClient<Configured> {
             commands: &commands,
         };
         match reply {
-            GpaReply::Hit { accounts, slot } => {
-                Some(check_min_context_slot(config, slot).map(|()| accounts))
-            }
+            GpaReply::Hit { accounts, slot } => Some(hit_answer(config, accounts, slot)),
             GpaReply::Load { session } => Some(self.load_program_accounts(seed, session).await),
             GpaReply::Rpc => None,
         }
@@ -373,39 +371,43 @@ impl RpcClient<Configured> {
         Ok(accounts)
     }
 
-    // Token data of the answer's mints, read in batches through the account cache.
-    // Returns `None` when a mint or Clock read fails. Absent mints are left out, as RPC does.
+    // Token data of the answer's mints, with mints and the Clock from the gPA lane.
+    // Values the lane lacks are read from RPC. Returns `None` when that read fails.
     async fn mint_data(
         &self,
         accounts: &ProgramAccounts,
         commitment: CommitmentConfig,
     ) -> Option<HashMap<Pubkey, SplTokenAdditionalDataV2>> {
-        let mut mints = HashMap::new();
-        for chunk in gpa::unique_mints(accounts).chunks(MAX_MULTIPLE_ACCOUNTS) {
-            let response = self
-                .get_multiple_accounts_with_commitment(chunk, commitment)
-                .await
-                .ok()?;
-            let found = chunk.iter().zip(response.value);
-            mints.extend(found.filter_map(|(mint, account)| Some((*mint, account?))));
+        let mut keys = gpa::unique_mints(accounts);
+        keys.push(gpa::CLOCK);
+        let account_sync = &self.mode.account_sync;
+        let lookup = account_sync.gpa_extras(commitment, keys.clone(), Extras::new(), 0);
+        let mut found = lookup.await.ok()?;
+        let missing: Vec<Pubkey> = keys
+            .into_iter()
+            .filter(|key| !found.contains_key(key))
+            .collect();
+        for chunk in missing.chunks(MAX_MULTIPLE_ACCOUNTS) {
+            found.extend(self.seed_extras(chunk, commitment).await?);
         }
-        // Only interest-bearing and scaled-amount mints use the time, so 0 is never read.
-        let unix_timestamp = if gpa::needs_clock(&mints) {
-            self.clock_timestamp(commitment).await?
-        } else {
-            0
-        };
-        Some(gpa::mint_data(&mints, unix_timestamp))
+        gpa::token_data(found)
     }
 
-    // Reads the Clock through the account cache, which keeps it subscribed while it is used.
-    async fn clock_timestamp(&self, commitment: CommitmentConfig) -> Option<i64> {
-        let clock = self
-            .get_account_with_commitment(&gpa::CLOCK, commitment)
+    // Reads mints or the Clock from plain RPC and merges them into the gPA lane.
+    async fn seed_extras(&self, keys: &[Pubkey], commitment: CommitmentConfig) -> Option<Extras> {
+        let response = self
+            .inner
+            .get_multiple_accounts_with_commitment(keys, commitment)
             .await
-            .ok()?
-            .value?;
-        gpa::clock_timestamp(&clock.data)
+            .ok()?;
+        if response.value.len() != keys.len() {
+            return None;
+        }
+        let seeds = keys.iter().copied().zip(response.value).collect();
+        let slot = response.context.slot;
+        let account_sync = &self.mode.account_sync;
+        let merged = account_sync.gpa_extras(commitment, keys.to_vec(), seeds, slot);
+        merged.await.ok()
     }
 }
 
@@ -415,6 +417,19 @@ struct GpaSeed<'a> {
     commitment: CommitmentConfig,
     key: GpaKey,
     commands: &'a tokio::sync::mpsc::Sender<GpaCommand>,
+}
+
+// Sorts by pubkey bytes unless the caller set `sortResults: false`, as RPC does.
+fn hit_answer(
+    config: &RpcProgramAccountsConfig,
+    mut accounts: ProgramAccounts,
+    slot: u64,
+) -> ClientResult<ProgramAccounts> {
+    check_min_context_slot(config, slot)?;
+    if config.sort_results != Some(false) {
+        accounts.sort_unstable_by_key(|(key, _)| *key);
+    }
+    Ok(accounts)
 }
 
 fn check_min_context_slot(config: &RpcProgramAccountsConfig, slot: u64) -> ClientResult<()> {
@@ -486,7 +501,9 @@ impl<Mode> Deref for RpcClient<Mode> {
 mod tests {
     use super::*;
     use crate::account_sync::gpa::tests::{extended_mint, mint_account, token_account};
-    use solana_account_decoder_client_types::UiAccountData;
+    use solana_account_decoder::encode_ui_account;
+    use solana_account_decoder_client_types::{UiAccountData, UiAccountEncoding::Base64};
+    use solana_client::nonblocking::rpc_client::Mocks;
     use solana_rpc_client_api::config::RpcAccountInfoConfig;
     use spl_token_2022_interface::extension::ExtensionType;
 
@@ -786,17 +803,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn json_parsed_scaled_mint_uses_the_cached_clock() {
+    async fn json_parsed_seeds_mints_and_clock_from_rpc_not_the_account_cache() {
         let mint = Pubkey::new_unique();
-        let client = configured(&[mint, gpa::CLOCK]);
-        let data = extended_mint(3, ExtensionType::ScaledUiAmount);
-        seed(&client, mint, Some(mint_account(data)), 12).await;
-        let accounts = vec![(Pubkey::new_unique(), Arc::new(token_account(mint, 1_500)))];
-        // The mock RPC has no Clock account, so the call goes to RPC.
-        let answer = client
-            .ui_answer(&TOKEN_2022, &json_parsed(), &accounts)
-            .await;
-        assert!(answer.is_none());
+        let scaled = mint_account(extended_mint(3, ExtensionType::ScaledUiAmount));
         let mut clock = vec![0; 40];
         clock[32..].copy_from_slice(&1i64.to_le_bytes());
         let clock = Account {
@@ -804,7 +813,26 @@ mod tests {
             data: clock,
             ..Default::default()
         };
-        seed(&client, gpa::CLOCK, Some(clock), 12).await;
+        let encode = |key, account| encode_ui_account(key, account, Base64, None, None);
+        let value = json!({
+            "context": { "slot": 5 },
+            "value": [encode(&mint, &scaled), encode(&gpa::CLOCK, &clock)],
+        });
+        let mocks = Mocks::from([(RpcRequest::GetMultipleAccounts, value)]);
+        let inner = SolanaRpcClient::new_mock_with_mocks("succeeds".into(), mocks);
+        let client = RpcClient::from_inner(inner)
+            .with_account_sync(AccountSyncConfig {
+                endpoint: "http://127.0.0.1:9".into(),
+                pinned_accounts: [mint, gpa::CLOCK].into(),
+                automatic_subscriptions: false,
+                ..Default::default()
+            })
+            .unwrap();
+        // The account cache holds other mint and Clock values, which the answer must not use.
+        let plain = mint_account(extended_mint(6, ExtensionType::MintCloseAuthority));
+        seed(&client, mint, Some(plain), 12).await;
+        seed(&client, gpa::CLOCK, Some(clock.clone()), 12).await;
+        let accounts = vec![(Pubkey::new_unique(), Arc::new(token_account(mint, 1_500)))];
         let answer = client
             .ui_answer(&TOKEN_2022, &json_parsed(), &accounts)
             .await;
@@ -813,6 +841,27 @@ mod tests {
         };
         assert_eq!(parsed.parsed["info"]["tokenAmount"]["uiAmountString"], "3");
         client.close().await.unwrap();
+    }
+
+    #[test]
+    fn hit_answer_sorts_by_pubkey_unless_sorting_is_off() {
+        let account = Arc::new(Account::default());
+        let mut keys: Vec<Pubkey> = (0..8).map(|_| Pubkey::new_unique()).collect();
+        keys.sort_by(|a, b| b.cmp(a));
+        let accounts: ProgramAccounts = keys.iter().map(|key| (*key, account.clone())).collect();
+        let order = |sort_results| {
+            let config = RpcProgramAccountsConfig {
+                sort_results,
+                ..Default::default()
+            };
+            let answer = hit_answer(&config, accounts.clone(), 1).unwrap();
+            answer.into_iter().map(|(key, _)| key).collect::<Vec<_>>()
+        };
+        let mut sorted = keys.clone();
+        sorted.sort();
+        assert_eq!(order(None), sorted);
+        assert_eq!(order(Some(true)), sorted);
+        assert_eq!(order(Some(false)), keys);
     }
 
     #[tokio::test]

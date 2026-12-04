@@ -34,6 +34,10 @@ impl<A> Cache<A> {
         self.entries.iter()
     }
 
+    pub fn retain(&mut self, keep: impl Fn(&Pubkey) -> bool) {
+        self.entries.retain(|key, _| keep(key));
+    }
+
     pub fn clear_entries(&mut self) {
         self.entries.clear();
     }

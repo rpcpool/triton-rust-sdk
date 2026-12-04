@@ -328,8 +328,10 @@ fn by_key(accounts: &Accounts) -> HashMap<Pubkey, Value> {
 }
 
 // Binary data is compared decoded, because two zstd encoders can give different bytes.
+// The JSON text round trip gives floats as a client parses them from RPC.
 fn comparable(account: &UiAccount) -> Value {
-    let mut value = serde_json::to_value(account).unwrap();
+    let text = serde_json::to_string(account).unwrap();
+    let mut value: Value = serde_json::from_str(&text).unwrap();
     if let Some(bytes) = account.data.decode() {
         value["data"] = Value::from(bytes);
     }

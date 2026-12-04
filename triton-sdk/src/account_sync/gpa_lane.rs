@@ -1,6 +1,10 @@
 //! getProgramAccounts cache for one commitment, fed by its own account-sync stream.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use solana_account::Account;
 use solana_commitment_config::CommitmentConfig;
@@ -13,18 +17,27 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    cache::CachedAccount,
-    gpa::{GpaEntry, GpaKey},
+    cache::{Cache, CachedAccount},
+    gpa::{self, GpaEntry, GpaKey},
     transport::{self, Desired, Event, StreamAccount},
 };
 use crate::config::AccountSyncConfig;
 
 pub(crate) type ProgramAccounts = Vec<(Pubkey, Arc<Account>)>;
+/// Mint and Clock accounts by key. `None` marks an account that does not exist.
+pub(crate) type Extras = HashMap<Pubkey, Option<Account>>;
 
 pub(crate) enum GpaCommand {
     Read {
         key: GpaKey,
         reply: oneshot::Sender<GpaReply>,
+    },
+    /// Merges `seeds` read from RPC at `slot`, then replies with the known values of `keys`.
+    Extras {
+        keys: Vec<Pubkey>,
+        seeds: Extras,
+        slot: u64,
+        reply: oneshot::Sender<Extras>,
     },
     Loaded {
         session: u64,
@@ -65,6 +78,9 @@ pub(crate) enum GpaReply {
 struct GpaLane {
     config: AccountSyncConfig,
     entries: HashMap<GpaKey, GpaEntry>,
+    // Mints and the Clock that jsonParsed answers read, kept from this lane's stream.
+    extras: Cache<Account>,
+    extra_keys: HashSet<Pubkey>,
     waiters: Vec<oneshot::Sender<GpaReply>>,
     disabled_until: Option<Instant>,
     max_slot: u64,
@@ -100,6 +116,8 @@ impl GpaLane {
         Self {
             config,
             entries: HashMap::new(),
+            extras: Cache::default(),
+            extra_keys: HashSet::new(),
             waiters: Vec::new(),
             disabled_until: None,
             max_slot: 0,
@@ -125,6 +143,12 @@ impl GpaLane {
     fn handle(&mut self, command: GpaCommand) {
         match command {
             GpaCommand::Read { key, reply } => self.read(key, reply),
+            GpaCommand::Extras {
+                keys,
+                seeds,
+                slot,
+                reply,
+            } => self.extras(keys, seeds, slot, reply),
             GpaCommand::Loaded {
                 session,
                 key,
@@ -163,6 +187,34 @@ impl GpaLane {
             return;
         }
         self.start_load(key, reply);
+    }
+
+    // The newest slot wins, as for stream updates. Seeds no entry needs are dropped after the reply.
+    fn extras(
+        &mut self,
+        keys: Vec<Pubkey>,
+        seeds: Extras,
+        slot: u64,
+        reply: oneshot::Sender<Extras>,
+    ) {
+        let seeded = !seeds.is_empty();
+        for (key, account) in seeds {
+            let cached = CachedAccount {
+                account,
+                slot,
+                version: 0,
+                stream: false,
+            };
+            self.extras.write(key, cached);
+        }
+        let known = keys
+            .into_iter()
+            .filter_map(|key| Some((key, self.extras.get(&key)?.account.clone())))
+            .collect();
+        let _ = reply.send(known);
+        if seeded {
+            self.refresh_desired();
+        }
     }
 
     // A fresh entry starts empty, so stream updates that arrive during the RPC load are kept.
@@ -223,6 +275,7 @@ impl GpaLane {
     // Upserts matching accounts and marks a tracked account that no longer matches.
     fn stream(&mut self, update: StreamAccount) {
         self.max_slot = self.max_slot.max(update.slot);
+        self.stream_extra(&update);
         let shared = Arc::new(update.account);
         for (key, entry) in &mut self.entries {
             let account = key.matches(&shared).then(|| shared.clone());
@@ -239,12 +292,43 @@ impl GpaLane {
         }
     }
 
+    fn stream_extra(&mut self, update: &StreamAccount) {
+        if !self.extra_keys.contains(&update.key) {
+            return;
+        }
+        let cached = CachedAccount {
+            account: (update.account.lamports > 0).then(|| update.account.clone()),
+            slot: update.slot,
+            version: update.version,
+            stream: true,
+        };
+        self.extras.write(update.key, cached);
+    }
+
+    // Mints of cached token accounts, plus the Clock while any token query is cached.
+    fn wanted_extras(&self) -> HashSet<Pubkey> {
+        let token_entries = self
+            .entries
+            .iter()
+            .filter(|(key, _)| gpa::is_token_program(&key.program));
+        let mut keys = HashSet::new();
+        for (_, entry) in token_entries {
+            keys.insert(gpa::CLOCK);
+            keys.extend(entry.mints());
+        }
+        keys
+    }
+
     // Cached accounts are watched by key too, so closes and owner changes reach `stream`.
     fn refresh_desired(&mut self) {
+        self.extra_keys = self.wanted_extras();
+        let extra_keys = &self.extra_keys;
+        self.extras.retain(|key| extra_keys.contains(key));
         let keys = self
             .entries
             .values()
             .flat_map(GpaEntry::live_keys)
+            .chain(&self.extra_keys)
             .copied()
             .collect();
         let owners = self.entries.keys().cloned().collect();
@@ -272,9 +356,10 @@ impl GpaLane {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use spl_token_2022_interface::extension::ExtensionType;
 
     use super::*;
+    use crate::account_sync::gpa::tests as gpa_tests;
 
     fn lane() -> GpaLane {
         let config = AccountSyncConfig {
@@ -365,6 +450,74 @@ mod tests {
         let mut want = vec![kept, added];
         want.sort();
         assert_eq!(keys, want);
+    }
+
+    fn extras(lane: &mut GpaLane, keys: &[Pubkey], seeds: Extras, slot: u64) -> Extras {
+        let (reply, mut response) = oneshot::channel();
+        lane.handle(GpaCommand::Extras {
+            keys: keys.to_vec(),
+            seeds,
+            slot,
+            reply,
+        });
+        response.try_recv().expect("reply is sent at once")
+    }
+
+    fn clock_account(unix_timestamp: i64) -> Account {
+        let mut data = vec![0; 40];
+        data[32..].copy_from_slice(&unix_timestamp.to_le_bytes());
+        Account {
+            lamports: 1,
+            data,
+            ..Default::default()
+        }
+    }
+
+    // The parsed `tokenAmount` of a 1500-unit account of `mint`, with the lane's mint and Clock.
+    fn lane_amount(lane: &mut GpaLane, mint: Pubkey) -> serde_json::Value {
+        let found = extras(lane, &[mint, gpa::CLOCK], Extras::new(), 0);
+        let data = gpa::token_data(found).expect("mint and Clock are known");
+        gpa_tests::parsed_amount(gpa_tests::token_account(mint, 1_500), &data)
+    }
+
+    #[tokio::test]
+    async fn token_queries_keep_mints_and_clock_from_their_own_stream() {
+        let mut lane = lane();
+        let mint = Pubkey::new_unique();
+        let token_2022 = gpa_tests::token_account(mint, 1).owner;
+        let filter = solana_rpc_client_api::filter::RpcFilterType::Memcmp(
+            solana_rpc_client_api::filter::Memcmp::new_raw_bytes(0, mint.to_bytes().to_vec()),
+        );
+        let key = GpaKey::new(token_2022, &[filter]).unwrap();
+        lane.set_session(1);
+        read(&mut lane, &key);
+        let holder = Pubkey::new_unique();
+        let loaded = vec![(holder, Arc::new(gpa_tests::token_account(mint, 1_500)))];
+        load(&mut lane, &key, loaded, 10);
+        let watched = HashSet::from([holder, mint, gpa::CLOCK]);
+        assert_eq!(lane.desired.borrow().keys, watched);
+        assert!(extras(&mut lane, &[mint, gpa::CLOCK], Extras::new(), 0).is_empty());
+
+        let interest = gpa_tests::extended_mint(3, ExtensionType::InterestBearingConfig);
+        lane.stream(update(mint, gpa_tests::mint_account(interest), 11));
+        lane.stream(update(gpa::CLOCK, clock_account(0), 11));
+        assert_eq!(lane_amount(&mut lane, mint)["uiAmountString"], "1.5");
+        lane.stream(update(gpa::CLOCK, clock_account(31_556_736), 12));
+        assert_ne!(lane_amount(&mut lane, mint)["uiAmountString"], "1.5");
+        let plain = gpa_tests::extended_mint(6, ExtensionType::MintCloseAuthority);
+        lane.stream(update(mint, gpa_tests::mint_account(plain), 13));
+        assert_eq!(lane_amount(&mut lane, mint)["decimals"], 6);
+
+        // An older RPC seed loses; a seed no query needs is returned, then dropped.
+        let other = Pubkey::new_unique();
+        let seeds = Extras::from([(mint, None), (other, None)]);
+        let merged = extras(&mut lane, &[mint, other], seeds, 5);
+        assert!(merged[&mint].is_some());
+        assert_eq!(merged[&other], None);
+        assert!(lane.extras.get(&other).is_none());
+        lane.entries.clear();
+        lane.refresh_desired();
+        assert!(lane.extras.get(&mint).is_none());
     }
 
     #[tokio::test]

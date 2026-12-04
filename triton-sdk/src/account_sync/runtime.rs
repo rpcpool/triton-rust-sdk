@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     cache::CachedAccount,
     gpa::GpaKey,
-    gpa_lane::{self, GpaCommand, GpaReply},
+    gpa_lane::{self, Extras, GpaCommand, GpaReply},
     lane::{self, Command},
 };
 use crate::{config::AccountSyncConfig, error::AccountSyncError};
@@ -116,11 +116,7 @@ impl AccountSyncRuntime {
         commitment: CommitmentConfig,
         key: GpaKey,
     ) -> Result<(GpaReply, mpsc::Sender<GpaCommand>), AccountSyncError> {
-        let commands = self
-            .get_or_spawn(&self.gpa_lanes, commitment, |config, cancel| {
-                gpa_lane::spawn(config, commitment, cancel)
-            })
-            .await?;
+        let commands = self.gpa_lane(commitment).await?;
         let (reply, reply_rx) = oneshot::channel();
         tokio::select! {
             _ = self.cancel.cancelled() => return Err(AccountSyncError::Closed),
@@ -131,6 +127,51 @@ impl AccountSyncRuntime {
             .map_err(|_| AccountSyncError::ChannelClosed)?
             .map_err(|_| AccountSyncError::ChannelClosed)?;
         Ok((reply, commands))
+    }
+
+    /// Merges RPC-read mints or Clock into the gPA lane and returns the lane's values.
+    ///
+    /// # Arguments
+    /// * `commitment` - selects the gPA lane.
+    /// * `keys` - the mints and Clock to return.
+    /// * `seeds` - accounts read from RPC at `slot`. Empty for a plain lookup.
+    /// * `slot` - the context slot of `seeds`.
+    ///
+    /// # Returns
+    /// The values the lane holds for `keys`. Keys it does not hold are left out.
+    ///
+    /// # Errors
+    /// When the runtime is closed or the lane stopped.
+    pub async fn gpa_extras(
+        &self,
+        commitment: CommitmentConfig,
+        keys: Vec<Pubkey>,
+        seeds: Extras,
+        slot: u64,
+    ) -> Result<Extras, AccountSyncError> {
+        let commands = self.gpa_lane(commitment).await?;
+        let (reply, reply_rx) = oneshot::channel();
+        let command = GpaCommand::Extras {
+            keys,
+            seeds,
+            slot,
+            reply,
+        };
+        tokio::select! {
+            _ = self.cancel.cancelled() => return Err(AccountSyncError::Closed),
+            result = commands.send(command) => result.map_err(|_| AccountSyncError::ChannelClosed)?,
+        }
+        reply_rx.await.map_err(|_| AccountSyncError::ChannelClosed)
+    }
+
+    async fn gpa_lane(
+        &self,
+        commitment: CommitmentConfig,
+    ) -> Result<mpsc::Sender<GpaCommand>, AccountSyncError> {
+        self.get_or_spawn(&self.gpa_lanes, commitment, |config, cancel| {
+            gpa_lane::spawn(config, commitment, cancel)
+        })
+        .await
     }
 
     async fn lane(

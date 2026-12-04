@@ -43,6 +43,9 @@ const TOKEN_ACCOUNT_TYPE: u8 = 2;
 const MAX_BASE58_BYTES: usize = 128;
 pub(crate) const CLOCK: Pubkey =
     Pubkey::from_str_const("SysvarC1ock11111111111111111111111111111111");
+// RPC gives the SPL Token native mint 9 decimals and never reads its account.
+const NATIVE_MINT: Pubkey = Pubkey::from_str_const("So11111111111111111111111111111111111111112");
+const NATIVE_MINT_DECIMALS: u8 = 9;
 
 /// One filter with memcmp bytes decoded, so equal queries give equal keys.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -118,6 +121,13 @@ impl GpaEntry {
             .iter()
             .filter(|(_, entry)| entry.account.is_some())
             .map(|(key, _)| key)
+    }
+
+    /// Mints of the token accounts in the answer that jsonParsed reads.
+    pub fn mints(&self) -> impl Iterator<Item = Pubkey> {
+        self.accounts
+            .iter()
+            .filter_map(|(_, entry)| mint_to_read(&entry.account.as_ref()?.data))
     }
 }
 
@@ -220,6 +230,10 @@ pub(crate) fn token_mint(data: &[u8]) -> Option<Pubkey> {
     get_token_account_mint(data)
 }
 
+fn mint_to_read(data: &[u8]) -> Option<Pubkey> {
+    token_mint(data).filter(|mint| *mint != NATIVE_MINT)
+}
+
 /// Builds the token data RPC passes to the parser for one mint, as Agave's
 /// `get_additional_mint_data` does.
 ///
@@ -243,37 +257,63 @@ pub(crate) fn additional_mint_data(
     })
 }
 
-/// Builds the token data of every mint that unpacks; RPC leaves the others out too.
+/// Builds the token data of every mint that unpacks, plus the native mint; RPC leaves the others out too.
 pub(crate) fn mint_data(
     mints: &HashMap<Pubkey, Account>,
     unix_timestamp: i64,
 ) -> HashMap<Pubkey, SplTokenAdditionalDataV2> {
+    let native = SplTokenAdditionalDataV2::with_decimals(NATIVE_MINT_DECIMALS);
     mints
         .iter()
         .filter_map(|(key, mint)| Some((*key, additional_mint_data(&mint.data, unix_timestamp)?)))
+        .chain([(NATIVE_MINT, native)])
         .collect()
 }
 
+/// Builds the token data of a jsonParsed answer from its mint and Clock accounts.
+///
+/// # Arguments
+/// * `found` - the mints and the Clock by key. `None` marks an account that does not exist.
+///
+/// # Returns
+/// The token data by mint, or `None` when a mint needs the time and the Clock is missing.
+pub(crate) fn token_data(
+    mut found: HashMap<Pubkey, Option<Account>>,
+) -> Option<HashMap<Pubkey, SplTokenAdditionalDataV2>> {
+    let clock = found.remove(&CLOCK).flatten();
+    let mints: HashMap<Pubkey, Account> = found
+        .into_iter()
+        .filter_map(|(key, mint)| Some((key, mint?)))
+        .collect();
+    // Only interest-bearing and scaled-amount mints use the time, so 0 is never read.
+    let unix_timestamp = if needs_clock(&mints) {
+        clock_timestamp(&clock?.data)?
+    } else {
+        0
+    };
+    Some(mint_data(&mints, unix_timestamp))
+}
+
 /// Returns true when a mint's UI amount depends on the Clock time.
-pub(crate) fn needs_clock(mints: &HashMap<Pubkey, Account>) -> bool {
+fn needs_clock(mints: &HashMap<Pubkey, Account>) -> bool {
     mints
         .values()
         .any(|mint| has_ui_amount_extension(&mint.data))
 }
 
 /// Returns the `unix_timestamp` of Clock sysvar data.
-pub(crate) fn clock_timestamp(data: &[u8]) -> Option<i64> {
+fn clock_timestamp(data: &[u8]) -> Option<i64> {
     match parse_sysvar(data, &CLOCK).ok()? {
         SysvarAccountType::Clock(clock) => Some(clock.unix_timestamp),
         _ => None,
     }
 }
 
-/// Returns the distinct mints of the token accounts in `accounts`.
+/// Returns the distinct mints of the token accounts in `accounts`, without the native mint.
 pub(crate) fn unique_mints(accounts: &[(Pubkey, Arc<Account>)]) -> Vec<Pubkey> {
     let mints: HashSet<Pubkey> = accounts
         .iter()
-        .filter_map(|(_, account)| token_mint(&account.data))
+        .filter_map(|(_, account)| mint_to_read(&account.data))
         .collect();
     mints.into_iter().collect()
 }
@@ -674,6 +714,26 @@ pub(crate) mod tests {
             token(vec![0; 10]),
         ];
         assert_eq!(unique_mints(&accounts), vec![mint]);
+    }
+
+    #[test]
+    fn native_mint_has_nine_decimals_and_is_never_read() {
+        let account = token_account(NATIVE_MINT, 1_500);
+        let accounts = [(Pubkey::new_unique(), Arc::new(account.clone()))];
+        assert!(unique_mints(&accounts).is_empty());
+        let amount = parsed_amount(account, &token_data(HashMap::new()).unwrap());
+        assert_eq!(amount["decimals"], 9);
+        assert_eq!(amount["uiAmountString"], "0.0000015");
+    }
+
+    #[test]
+    fn token_data_needs_the_clock_only_for_ui_amount_mints() {
+        let mint = Pubkey::new_unique();
+        let plain = extended_mint(3, ExtensionType::MintCloseAuthority);
+        let scaled = extended_mint(3, ExtensionType::ScaledUiAmount);
+        let found = |data| HashMap::from([(mint, Some(mint_account(data))), (CLOCK, None)]);
+        assert_eq!(token_data(found(plain)).unwrap()[&mint].decimals, 3);
+        assert!(token_data(found(scaled)).is_none());
     }
 
     fn assert_json_amount(account: Account, mint: Pubkey, data: Vec<u8>) {
