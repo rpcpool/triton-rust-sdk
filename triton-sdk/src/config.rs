@@ -29,7 +29,7 @@ pub struct AccountSyncConfig {
 /// getProgramAccounts cache settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GpaConfig {
-    /// How long a cached program query lives before it is loaded again from RPC.
+    /// How long a cached program query stays cached without being read.
     pub ttl: Duration,
 }
 

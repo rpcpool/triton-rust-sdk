@@ -33,5 +33,5 @@ yellowstone-account-sync-proto = { workspace = true }
 async-trait = "0.1"
 serde_json = "1"
 sha2 = "0.10"
-tokio = { workspace = true, features = ["signal", "net"] }
+tokio = { workspace = true, features = ["signal", "net", "test-util"] }
 tokio-stream = { workspace = true, features = ["net"] }

@@ -107,20 +107,25 @@ async fn json_parsed_scaled_ui_amount_mint_is_served_from_cache() {
 }
 
 #[tokio::test]
-async fn ttl_expiry_reloads_from_rpc_once() {
+async fn query_in_use_stays_cached_and_idle_query_reloads_once() {
     let env = Env::load().await;
     let shape = common::shape("02_");
     let ttl = Duration::from_secs(3);
     let sdk = Sdk::new(&env, ttl);
     first_call(&env, &sdk, &shape).await;
-    for _ in 0..3 {
+    // Reads every second for three TTLs keep the query cached, and the stream keeps it fresh.
+    for _ in 0..9 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
         env.ok(sdk.gpa(&shape, &shape.config).await);
     }
-    assert_eq!(sdk.gpa_calls(), 1, "calls inside one TTL make no RPC call");
-    tokio::time::sleep(ttl).await;
-    // After the TTL the next call loads from RPC once more and is cached again.
+    assert_eq!(sdk.gpa_calls(), 1, "a query in use makes no RPC call");
+    if let Err(reason) = common::check_hits(&env, &sdk, &shape).await {
+        panic!("{}: {reason}", shape.name);
+    }
+    // Not read for the TTL and a refresh tick, the query is dropped and the next call loads it.
+    tokio::time::sleep(ttl + Duration::from_secs(2)).await;
     first_call(&env, &sdk, &shape).await;
-    assert_eq!(sdk.gpa_calls(), 2, "one load after the TTL");
+    assert_eq!(sdk.gpa_calls(), 2, "one load after the query was idle");
     sdk.close().await;
 }
 

@@ -101,15 +101,15 @@ pub(super) enum GpaState {
     Seeding { min_slot: u64 },
     /// RPC had not reached `min_slot`. The next stream update that completes it starts the load again.
     Retry { min_slot: u64 },
-    /// The re-load is merged. No more re-loads until the TTL ends.
+    /// The re-load is merged. No more re-loads while the entry stays cached.
     Verified,
 }
 
 /// The accounts of one cached query. Tombstones mark accounts that stopped matching.
 pub(super) struct GpaEntry {
     pub accounts: Cache<Arc<Account>>,
-    /// When the first load was merged, or when the entry was made before that. The TTL starts here.
-    pub created: Instant,
+    /// When the query was last read. The entry expires once this is older than the TTL.
+    pub last_read: Instant,
     /// True once a load is merged, so the entry serves hits.
     pub loaded: bool,
     pub state: GpaState,
@@ -119,7 +119,7 @@ impl GpaEntry {
     pub fn new() -> Self {
         Self {
             accounts: Cache::default(),
-            created: Instant::now(),
+            last_read: Instant::now(),
             loaded: false,
             state: GpaState::Waiting,
         }

@@ -216,25 +216,24 @@ impl GpaLane {
     }
 
     // A miss subscribes the query's owner filter, and the caller loads it once the stream is up.
+    // Every read marks the entry as read now.
     fn read(&mut self, key: GpaKey, reply: oneshot::Sender<GpaReply>) {
         let now = Instant::now();
         if self.disabled_until.is_some_and(|until| until > now) {
             let _ = reply.send(GpaReply::Rpc);
             return;
         }
-        let ttl = self.ttl();
-        if let Some(entry) = self.entries.get(&key)
-            && entry.loaded
-            && entry.created + ttl > now
-        {
-            let accounts = entry.snapshot();
-            let _ = reply.send(GpaReply::Hit {
-                accounts,
-                slot: self.max_slot,
-            });
-            return;
-        }
-        if self.entries.get(&key).is_none_or(|entry| entry.loaded) {
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.last_read = now;
+            if entry.loaded {
+                let accounts = entry.snapshot();
+                let _ = reply.send(GpaReply::Hit {
+                    accounts,
+                    slot: self.max_slot,
+                });
+                return;
+            }
+        } else {
             self.entries.insert(key, GpaEntry::new());
             self.refresh_desired();
         }
@@ -331,10 +330,11 @@ impl GpaLane {
         self.refresh_desired();
     }
 
+    // Drops entries not read for the TTL, with the filters and watches only they needed.
     fn expire(&mut self) {
         let now = Instant::now();
         let ttl = self.ttl();
-        self.entries.retain(|_, entry| entry.created + ttl > now);
+        self.entries.retain(|_, entry| entry.last_read + ttl > now);
         self.waiters.retain(|waiter| !waiter.is_closed());
         self.refresh_desired();
     }
@@ -510,17 +510,14 @@ fn complete_slot(update: &StreamAccount) -> u64 {
 /// Writes an RPC load read at `slot` into an entry. The newest slot wins, the stream on a tie.
 ///
 /// An account the entry holds at `slot` or older that the load lacks no longer matches, so it
-/// gets a tombstone at `slot`. The first load makes the entry serve hits and starts its TTL.
+/// gets a tombstone at `slot`. The first load makes the entry serve hits.
 ///
 /// # Arguments
 /// * `entry` - the query's entry.
 /// * `accounts` - the accounts of the load.
 /// * `slot` - the context slot of the load.
 fn merge_load(entry: &mut GpaEntry, accounts: ProgramAccounts, slot: u64) {
-    if !entry.loaded {
-        entry.loaded = true;
-        entry.created = Instant::now();
-    }
+    entry.loaded = true;
     let loaded: HashSet<Pubkey> = accounts.iter().map(|(pubkey, _)| *pubkey).collect();
     let gone: Vec<Pubkey> = entry
         .accounts
@@ -844,7 +841,7 @@ mod tests {
         assert_eq!(
             state(&lane, &key),
             GpaState::Verified,
-            "one re-load per TTL"
+            "one re-load while the entry stays cached"
         );
     }
 
@@ -1271,10 +1268,52 @@ mod tests {
         lane.disabled_until = None;
         lane.set_session(1);
         read(&mut lane, &key);
-        lane.entries.get_mut(&key).unwrap().created =
+        lane.entries.get_mut(&key).unwrap().last_read =
             Instant::now() - lane.ttl() - Duration::from_secs(1);
         lane.expire();
         assert!(lane.entries.is_empty());
         assert!(lane.desired.borrow().owners.is_empty());
+    }
+
+    // Returns a lane with one loaded query that holds `cached`.
+    fn loaded_lane(cached: Pubkey) -> (GpaLane, GpaKey) {
+        let mut lane = lane();
+        let program = Pubkey::new_unique();
+        let key = gpa_key(program);
+        lane.set_session(1);
+        read(&mut lane, &key);
+        let accounts = vec![(cached, Arc::new(program_account(program, 7)))];
+        load(&mut lane, &key, accounts, 10);
+        (lane, key)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn query_read_more_often_than_the_ttl_stays_cached() {
+        let (mut lane, key) = loaded_lane(Pubkey::new_unique());
+        for _ in 0..5 {
+            tokio::time::advance(lane.ttl() / 2).await;
+            lane.expire();
+            assert!(
+                matches!(read(&mut lane, &key), GpaReply::Hit { .. }),
+                "a query in use is never loaded again"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn query_not_read_for_the_ttl_is_removed() {
+        let cached = Pubkey::new_unique();
+        let (mut lane, key) = loaded_lane(cached);
+        tokio::time::advance(lane.ttl() - Duration::from_millis(1)).await;
+        lane.expire();
+        assert!(lane.desired.borrow().keys.contains(&cached));
+        tokio::time::advance(Duration::from_millis(1)).await;
+        lane.expire();
+        assert!(lane.entries.is_empty());
+        assert!(lane.desired.borrow().is_empty(), "no filter or watch left");
+        assert!(matches!(
+            read(&mut lane, &key),
+            GpaReply::Load { session: 1 }
+        ));
     }
 }
