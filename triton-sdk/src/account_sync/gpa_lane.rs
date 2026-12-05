@@ -13,7 +13,7 @@ use solana_client::nonblocking::rpc_client::RpcClient as SolanaRpcClient;
 use solana_commitment_config::CommitmentConfig;
 use solana_pubkey::Pubkey;
 use solana_rpc_client_api::{
-    client_error::{Error as ClientError, ErrorKind as ClientErrorKind},
+    client_error::{Error as ClientError, ErrorKind as ClientErrorKind, Result as ClientResult},
     config::{RpcAccountInfoConfig, RpcProgramAccountsConfig},
     custom_error::JSON_RPC_SERVER_ERROR_MIN_CONTEXT_SLOT_NOT_REACHED,
     request::{RpcError, RpcRequest},
@@ -49,7 +49,14 @@ pub(crate) enum GpaCommand {
         slot: u64,
         reply: oneshot::Sender<Extras>,
     },
-    /// The result of the seed load started at `min_slot`: the accounts and their slot.
+    /// The first load of a query, which the caller made for a `GpaReply::Load`.
+    Loaded {
+        session: u64,
+        key: GpaKey,
+        accounts: ProgramAccounts,
+        slot: u64,
+    },
+    /// The result of the re-load started at `min_slot`: the accounts and their slot.
     Seeded {
         session: u64,
         key: GpaKey,
@@ -88,6 +95,8 @@ pub(crate) enum GpaReply {
         accounts: ProgramAccounts,
         slot: u64,
     },
+    /// Load from RPC with [`load`], answer from it, then send `GpaCommand::Loaded` with this session.
+    Load { session: u64 },
     /// Send the call to RPC and cache nothing.
     Rpc,
 }
@@ -98,11 +107,13 @@ struct GpaLane {
     // Mints and the Clock that jsonParsed answers read, kept from this lane's stream.
     extras: Cache<Account>,
     extra_keys: HashSet<Pubkey>,
+    // Reads that wait for the stream session before they load.
+    waiters: Vec<oneshot::Sender<GpaReply>>,
     disabled_until: Option<Instant>,
     max_slot: u64,
     session: u64,
     desired: watch::Sender<Desired>,
-    // Seed loads read RPC at this commitment and report back on `commands`.
+    // Re-loads read RPC at this commitment and report back on `commands`.
     rpc: Arc<SolanaRpcClient>,
     commitment: CommitmentConfig,
     commands: mpsc::Sender<GpaCommand>,
@@ -145,6 +156,7 @@ impl GpaLane {
             entries: HashMap::new(),
             extras: Cache::default(),
             extra_keys: HashSet::new(),
+            waiters: Vec::new(),
             disabled_until: None,
             max_slot: 0,
             session: 0,
@@ -171,15 +183,19 @@ impl GpaLane {
 
     fn handle(&mut self, command: GpaCommand) {
         match command {
-            GpaCommand::Read { key, reply } => {
-                let _ = reply.send(self.read(key));
-            }
+            GpaCommand::Read { key, reply } => self.read(key, reply),
             GpaCommand::Extras {
                 keys,
                 seeds,
                 slot,
                 reply,
             } => self.extras(keys, seeds, slot, reply),
+            GpaCommand::Loaded {
+                session,
+                key,
+                accounts,
+                slot,
+            } => self.loaded(session, key, accounts, slot),
             GpaCommand::Seeded {
                 session,
                 key,
@@ -199,24 +215,35 @@ impl GpaLane {
         self.config.gpa.clone().unwrap_or_default().ttl
     }
 
-    // A miss subscribes the query's owner filter and sends this call to RPC. The cache loads later.
-    fn read(&mut self, key: GpaKey) -> GpaReply {
+    // A miss subscribes the query's owner filter, and the caller loads it once the stream is up.
+    fn read(&mut self, key: GpaKey, reply: oneshot::Sender<GpaReply>) {
         let now = Instant::now();
         if self.disabled_until.is_some_and(|until| until > now) {
-            return GpaReply::Rpc;
+            let _ = reply.send(GpaReply::Rpc);
+            return;
         }
-        let fresh = |entry: &GpaEntry| entry.created + self.ttl() > now;
-        match self.entries.get(&key) {
-            Some(entry) if entry.state == GpaState::Loaded && fresh(entry) => GpaReply::Hit {
-                accounts: entry.snapshot(),
+        let ttl = self.ttl();
+        if let Some(entry) = self.entries.get(&key)
+            && entry.loaded
+            && entry.created + ttl > now
+        {
+            let accounts = entry.snapshot();
+            let _ = reply.send(GpaReply::Hit {
+                accounts,
                 slot: self.max_slot,
-            },
-            Some(entry) if entry.state != GpaState::Loaded => GpaReply::Rpc,
-            _ => {
-                self.entries.insert(key, GpaEntry::new());
-                self.refresh_desired();
-                GpaReply::Rpc
-            }
+            });
+            return;
+        }
+        if self.entries.get(&key).is_none_or(|entry| entry.loaded) {
+            self.entries.insert(key, GpaEntry::new());
+            self.refresh_desired();
+        }
+        if self.session == 0 {
+            self.waiters.push(reply);
+        } else {
+            let _ = reply.send(GpaReply::Load {
+                session: self.session,
+            });
         }
     }
 
@@ -248,6 +275,19 @@ impl GpaLane {
         }
     }
 
+    // A first load from an older session is dropped: a reconnect cleared its entry.
+    fn loaded(&mut self, session: u64, key: GpaKey, accounts: ProgramAccounts, slot: u64) {
+        let Some(entry) = self.entries.get_mut(&key) else {
+            return;
+        };
+        if session != self.session {
+            return;
+        }
+        merge_load(entry, accounts, slot);
+        self.max_slot = self.max_slot.max(slot);
+        self.refresh_desired();
+    }
+
     // When RPC was behind, the next stream update retries; other failures wait for an owner filter
     // update. Results of older loads are dropped.
     fn seeded(
@@ -267,6 +307,7 @@ impl GpaLane {
             Ok(loaded) => loaded,
             Err(SeedFailure::Behind) => {
                 entry.state = GpaState::Retry { min_slot };
+                self.refresh_desired();
                 return;
             }
             Err(SeedFailure::Other) => {
@@ -274,9 +315,8 @@ impl GpaLane {
                 return;
             }
         };
-        merge_seed(entry, accounts, slot);
-        entry.state = GpaState::Loaded;
-        entry.created = Instant::now();
+        merge_load(entry, accounts, slot);
+        entry.state = GpaState::Verified;
         self.max_slot = self.max_slot.max(slot);
         self.refresh_desired();
     }
@@ -285,6 +325,9 @@ impl GpaLane {
         self.set_session(0);
         self.disabled_until = Some(Instant::now() + self.ttl());
         self.entries.clear();
+        for waiter in self.waiters.drain(..) {
+            let _ = waiter.send(GpaReply::Rpc);
+        }
         self.refresh_desired();
     }
 
@@ -292,6 +335,7 @@ impl GpaLane {
         let now = Instant::now();
         let ttl = self.ttl();
         self.entries.retain(|_, entry| entry.created + ttl > now);
+        self.waiters.retain(|waiter| !waiter.is_closed());
         self.refresh_desired();
     }
 
@@ -317,7 +361,7 @@ impl GpaLane {
         }
     }
 
-    /// Starts the seed load of the waiting query that `update` matches, if it is the only match.
+    /// Starts the re-load of the waiting query that `update` matches, if it is the only match.
     ///
     /// An update for a key this lane does not watch by pubkey, that only one query matches,
     /// came through that query's owner filter. So the filter is live from the update's slot on,
@@ -369,7 +413,9 @@ impl GpaLane {
         let commands = self.commands.clone();
         let (session, commitment) = (self.session, self.commitment);
         tokio::spawn(async move {
-            let loaded = seed_load(&rpc, &key, commitment, min_slot).await;
+            let loaded = load(&rpc, &key, commitment, Some(min_slot))
+                .await
+                .map_err(|error| seed_failure(&error));
             let seeded = GpaCommand::Seeded {
                 session,
                 key,
@@ -393,16 +439,15 @@ impl GpaLane {
         self.extras.write(update.key, cached);
     }
 
-    // Mints of cached token accounts, plus the Clock while any token query is cached.
-    // The Clock also gives a not yet loaded query a stream update every slot, for seed retries.
+    // The Clock while any query is cached, so max_slot follows the chain even on quiet queries.
+    // Mints of cached token accounts, for jsonParsed answers.
     fn wanted_extras(&self) -> HashSet<Pubkey> {
         let mut keys = HashSet::new();
+        if !self.entries.is_empty() {
+            keys.insert(gpa::CLOCK);
+        }
         for (key, entry) in &self.entries {
-            let token = gpa::is_token_program(&key.program);
-            if token || entry.state != GpaState::Loaded {
-                keys.insert(gpa::CLOCK);
-            }
-            if token {
+            if gpa::is_token_program(&key.program) {
                 keys.extend(entry.mints());
             }
         }
@@ -436,6 +481,10 @@ impl GpaLane {
         if session == 0 {
             self.entries.clear();
             self.refresh_desired();
+            return;
+        }
+        for waiter in self.waiters.drain(..) {
+            let _ = waiter.send(GpaReply::Load { session });
         }
     }
 }
@@ -458,16 +507,20 @@ fn complete_slot(update: &StreamAccount) -> u64 {
     }
 }
 
-/// Writes a seed load read at `slot` into an entry. The newest slot wins, the stream on a tie.
+/// Writes an RPC load read at `slot` into an entry. The newest slot wins, the stream on a tie.
 ///
 /// An account the entry holds at `slot` or older that the load lacks no longer matches, so it
-/// gets a tombstone at `slot`.
+/// gets a tombstone at `slot`. The first load makes the entry serve hits and starts its TTL.
 ///
 /// # Arguments
 /// * `entry` - the query's entry.
 /// * `accounts` - the accounts of the load.
 /// * `slot` - the context slot of the load.
-fn merge_seed(entry: &mut GpaEntry, accounts: ProgramAccounts, slot: u64) {
+fn merge_load(entry: &mut GpaEntry, accounts: ProgramAccounts, slot: u64) {
+    if !entry.loaded {
+        entry.loaded = true;
+        entry.created = Instant::now();
+    }
     let loaded: HashSet<Pubkey> = accounts.iter().map(|(pubkey, _)| *pubkey).collect();
     let gone: Vec<Pubkey> = entry
         .accounts
@@ -490,36 +543,35 @@ fn merge_seed(entry: &mut GpaEntry, accounts: ProgramAccounts, slot: u64) {
     }
 }
 
-/// Loads the full accounts of a query from RPC.
+/// Loads the full accounts of a query from RPC, with the context slot.
 ///
 /// # Arguments
 /// * `rpc` - the RPC client.
 /// * `key` - the query.
 /// * `commitment` - the lane's commitment.
-/// * `min_slot` - the oldest context slot the answer may have.
+/// * `min_slot` - the oldest context slot the answer may have, if any.
 ///
 /// # Returns
 /// The accounts and the context slot.
 ///
 /// # Errors
-/// [`SeedFailure::Behind`] when RPC has not reached `min_slot`, [`SeedFailure::Other`] for any
-/// other failure.
-async fn seed_load(
+/// The RPC error, or a parse error when the answer has no context or bad accounts.
+pub(crate) async fn load(
     rpc: &SolanaRpcClient,
     key: &GpaKey,
     commitment: CommitmentConfig,
-    min_slot: u64,
-) -> Result<(ProgramAccounts, u64), SeedFailure> {
-    let config = seed_config(key, commitment, min_slot);
+    min_slot: Option<u64>,
+) -> ClientResult<(ProgramAccounts, u64)> {
+    let config = load_config(key, commitment, min_slot);
     let params = json!([key.program.to_string(), config]);
     let response = rpc
         .send::<OptionalContext<Vec<RpcKeyedAccount>>>(RpcRequest::GetProgramAccounts, params)
-        .await
-        .map_err(|error| seed_failure(&error))?;
+        .await?;
+    let parse_error = || ClientError::from(RpcError::ParseError("program accounts".into()));
     let OptionalContext::Context(response) = response else {
-        return Err(SeedFailure::Other);
+        return Err(parse_error());
     };
-    let accounts = decode_keyed(response.value).ok_or(SeedFailure::Other)?;
+    let accounts = decode_keyed(response.value).ok_or_else(parse_error)?;
     Ok((accounts, response.context.slot))
 }
 
@@ -533,18 +585,18 @@ fn seed_failure(error: &ClientError) -> SeedFailure {
     }
 }
 
-/// Builds the RPC config of a seed load: full base64 data, with the context slot.
-fn seed_config(
+/// Builds the RPC config of a load: full base64 data, with the context slot.
+fn load_config(
     key: &GpaKey,
     commitment: CommitmentConfig,
-    min_slot: u64,
+    min_slot: Option<u64>,
 ) -> RpcProgramAccountsConfig {
     RpcProgramAccountsConfig {
         filters: Some(key.filters.iter().map(gpa::rpc_filter).collect()),
         account_config: RpcAccountInfoConfig {
             encoding: Some(UiAccountEncoding::Base64),
             commitment: Some(commitment),
-            min_context_slot: Some(min_slot),
+            min_context_slot: min_slot,
             data_slice: None,
         },
         with_context: Some(true),
@@ -618,8 +670,18 @@ mod tests {
         lane.entries[key].state
     }
 
-    // Finishes a seed load at `slot` for an entry that `read` created.
+    // Hands the lane the first load, read at `slot`, for an entry that `read` created.
     fn load(lane: &mut GpaLane, key: &GpaKey, accounts: ProgramAccounts, slot: u64) {
+        lane.handle(GpaCommand::Loaded {
+            session: lane.session,
+            key: key.clone(),
+            accounts,
+            slot,
+        });
+    }
+
+    // Hands the lane a successful re-load read at `slot`, as if an update at `slot` started it.
+    fn verify(lane: &mut GpaLane, key: &GpaKey, accounts: ProgramAccounts, slot: u64) {
         lane.entries.get_mut(key).unwrap().state = GpaState::Seeding { min_slot: slot };
         lane.handle(GpaCommand::Seeded {
             session: lane.session,
@@ -627,6 +689,10 @@ mod tests {
             min_slot: slot,
             loaded: Ok((accounts, slot)),
         });
+    }
+
+    fn keys(accounts: &ProgramAccounts) -> HashSet<Pubkey> {
+        accounts.iter().map(|(pubkey, _)| *pubkey).collect()
     }
 
     fn update(key: Pubkey, account: Account, slot: u64) -> StreamAccount {
@@ -659,10 +725,67 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn miss_goes_to_rpc_until_an_owner_filter_update_seeds_the_cache() {
+    async fn first_load_is_cached_at_once() {
+        let mut lane = lane();
         let program = Pubkey::new_unique();
         let key = gpa_key(program);
-        let (streamed, snapshot) = (Pubkey::new_unique(), Pubkey::new_unique());
+        lane.set_session(1);
+        assert!(matches!(
+            read(&mut lane, &key),
+            GpaReply::Load { session: 1 }
+        ));
+        assert!(lane.desired.borrow().owners.contains(&key));
+        let cached = Pubkey::new_unique();
+        load(
+            &mut lane,
+            &key,
+            vec![(cached, Arc::new(program_account(program, 7)))],
+            10,
+        );
+        let GpaReply::Hit { accounts, slot } = read(&mut lane, &key) else {
+            panic!("want a cache hit right after the first load");
+        };
+        assert_eq!((keys(&accounts), slot), (HashSet::from([cached]), 10));
+        assert_eq!(state(&lane, &key), GpaState::Waiting);
+        assert!(
+            lane.desired.borrow().keys.contains(&cached),
+            "watched at once"
+        );
+        // A watched account's update may come through its key watch, so it starts no reload.
+        lane.stream(update(cached, program_account(program, 7), 11));
+        assert_eq!(state(&lane, &key), GpaState::Waiting);
+        // A new account can only come through the owner filter.
+        let added = Pubkey::new_unique();
+        lane.stream(update(added, program_account(program, 7), 12));
+        assert_eq!(state(&lane, &key), GpaState::Seeding { min_slot: 12 });
+    }
+
+    #[tokio::test]
+    async fn first_read_waits_for_the_stream_session() {
+        let mut lane = lane();
+        let key = gpa_key(Pubkey::new_unique());
+        let (reply, mut response) = oneshot::channel();
+        lane.handle(GpaCommand::Read {
+            key: key.clone(),
+            reply,
+        });
+        assert!(response.try_recv().is_err());
+        lane.handle(Event::Session(1).into());
+        assert!(matches!(
+            response.try_recv(),
+            Ok(GpaReply::Load { session: 1 })
+        ));
+    }
+
+    #[tokio::test]
+    async fn owner_filter_update_starts_one_reload_at_its_slot() {
+        let program = Pubkey::new_unique();
+        let key = gpa_key(program);
+        let (first, streamed, snapshot) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
         let account = encode_ui_account(
             &snapshot,
             &program_account(program, 7),
@@ -679,14 +802,18 @@ mod tests {
         let rpc = SolanaRpcClient::new_mock_with_mocks("succeeds".into(), mocks);
         let (mut lane, mut results) = lane_with(rpc);
         lane.set_session(1);
-        assert!(matches!(read(&mut lane, &key), GpaReply::Rpc));
-        assert!(lane.desired.borrow().owners.contains(&key));
-        assert_eq!(state(&lane, &key), GpaState::Waiting);
+        read(&mut lane, &key);
+        load(
+            &mut lane,
+            &key,
+            vec![(first, Arc::new(program_account(program, 7)))],
+            10,
+        );
 
         lane.stream(update(streamed, program_account(program, 7), 20));
         assert_eq!(state(&lane, &key), GpaState::Seeding { min_slot: 20 });
-        assert!(matches!(read(&mut lane, &key), GpaReply::Rpc));
-        let config = seed_config(&key, lane.commitment, 20);
+        assert!(matches!(read(&mut lane, &key), GpaReply::Hit { .. }));
+        let config = load_config(&key, lane.commitment, Some(20));
         assert_eq!(config.account_config.min_context_slot, Some(20));
         assert_eq!(
             GpaKey::new(program, &config.filters.unwrap()),
@@ -703,17 +830,26 @@ mod tests {
             }
         ));
         lane.handle(seeded);
+        assert_eq!(state(&lane, &key), GpaState::Verified);
         let GpaReply::Hit { accounts, slot } = read(&mut lane, &key) else {
-            panic!("want a cache hit after the seed");
+            panic!("want a cache hit after the re-load");
         };
-        assert_eq!(slot, 21);
-        let keys: HashSet<_> = accounts.iter().map(|(pubkey, _)| *pubkey).collect();
-        // The load at slot 21 does not hold the account streamed at 20, so it is gone.
-        assert_eq!(keys, HashSet::from([snapshot]));
+        // The re-load at slot 21 lacks the accounts of slots 10 and 20, so they are gone.
+        assert_eq!((keys(&accounts), slot), (HashSet::from([snapshot]), 21));
+        lane.stream(update(
+            Pubkey::new_unique(),
+            program_account(program, 7),
+            22,
+        ));
+        assert_eq!(
+            state(&lane, &key),
+            GpaState::Verified,
+            "one re-load per TTL"
+        );
     }
 
     #[tokio::test]
-    async fn update_for_a_watched_pubkey_does_not_start_a_seed() {
+    async fn update_for_a_watched_pubkey_does_not_start_a_reload() {
         let mut lane = lane();
         let program = Pubkey::new_unique();
         let cached_key = gpa_key(program);
@@ -726,9 +862,12 @@ mod tests {
         read(&mut lane, &cached_key);
         let cached = Pubkey::new_unique();
         let loaded = vec![(cached, Arc::new(program_account(program, 7)))];
-        load(&mut lane, &cached_key, loaded, 10);
+        load(&mut lane, &cached_key, loaded.clone(), 10);
+        verify(&mut lane, &cached_key, loaded, 10);
+        assert!(lane.desired.borrow().keys.contains(&cached));
         read(&mut lane, &new_key);
-        lane.stream(update(cached, program_account(program, 7), 11));
+        // Data [9, 0] matches only the new query, but the pubkey watch may have sent it.
+        lane.stream(update(cached, program_account(program, 9), 11));
         assert_eq!(state(&lane, &new_key), GpaState::Waiting);
         let fresh = Pubkey::new_unique();
         lane.stream(update(fresh, program_account(program, 9), 12));
@@ -736,7 +875,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn update_that_another_query_matches_does_not_start_a_seed() {
+    async fn update_that_another_query_matches_does_not_start_a_reload() {
         let mut lane = lane();
         let program = Pubkey::new_unique();
         let cached_key = gpa_key(program);
@@ -765,7 +904,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn seed_removes_older_accounts_it_does_not_hold() {
+    async fn reload_removes_older_accounts_it_does_not_hold() {
         let mut lane = lane();
         let program = Pubkey::new_unique();
         let key = gpa_key(program);
@@ -796,7 +935,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_seed_waits_for_the_next_owner_filter_update() {
+    async fn failed_reload_waits_for_the_next_owner_filter_update() {
         let (mut lane, mut results) = lane_with(SolanaRpcClient::new_mock("fails".into()));
         let program = Pubkey::new_unique();
         let key = gpa_key(program);
@@ -818,7 +957,6 @@ mod tests {
         ));
         lane.handle(failed);
         assert_eq!(state(&lane, &key), GpaState::Waiting);
-        assert!(matches!(read(&mut lane, &key), GpaReply::Rpc));
         lane.stream(update(gpa::CLOCK, clock_account(0), 22));
         assert_eq!(
             state(&lane, &key),
@@ -842,16 +980,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn seed_retries_after_rpc_was_behind_on_any_update_that_completes_its_slot() {
+    async fn reload_retries_after_rpc_was_behind_on_any_update_that_completes_its_slot() {
         let mut lane = lane();
         let program = Pubkey::new_unique();
         let key = gpa_key(program);
         lane.set_session(1);
         read(&mut lane, &key);
-        assert!(
-            lane.desired.borrow().keys.contains(&gpa::CLOCK),
-            "Clock watched while waiting"
-        );
         lane.stream(update(
             Pubkey::new_unique(),
             program_account(program, 7),
@@ -872,10 +1006,36 @@ mod tests {
         );
         lane.stream(update(gpa::CLOCK, clock_account(0), 21));
         assert_eq!(state(&lane, &key), GpaState::Seeding { min_slot: 20 });
-        load(&mut lane, &key, Vec::new(), 21);
+        lane.handle(GpaCommand::Seeded {
+            session: 1,
+            key: key.clone(),
+            min_slot: 20,
+            loaded: Ok((Vec::new(), 21)),
+        });
+        assert_eq!(state(&lane, &key), GpaState::Verified);
+    }
+
+    #[tokio::test]
+    async fn quiet_non_token_query_watches_the_clock_and_its_slot_follows_it() {
+        let mut lane = lane();
         assert!(
             !lane.desired.borrow().keys.contains(&gpa::CLOCK),
-            "loaded query needs no Clock"
+            "no Clock without cached queries"
+        );
+        let key = gpa_key(Pubkey::new_unique());
+        lane.set_session(1);
+        read(&mut lane, &key);
+        assert!(
+            lane.desired.borrow().keys.contains(&gpa::CLOCK),
+            "a non-token query watches the Clock"
+        );
+        lane.stream(update(gpa::CLOCK, clock_account(0), 1_050));
+        assert_eq!(lane.max_slot, 1_049, "Clock 1050 completes slot 1049");
+        lane.entries.clear();
+        lane.refresh_desired();
+        assert!(
+            !lane.desired.borrow().keys.contains(&gpa::CLOCK),
+            "Clock dropped when no query is cached"
         );
     }
 
@@ -969,8 +1129,14 @@ mod tests {
         read(&mut lane, &key);
         let holder = Pubkey::new_unique();
         let loaded = vec![(holder, Arc::new(gpa_tests::token_account(mint, 1_500)))];
-        load(&mut lane, &key, loaded, 10);
+        load(&mut lane, &key, loaded.clone(), 10);
         let watched = HashSet::from([holder, mint, gpa::CLOCK]);
+        assert_eq!(
+            lane.desired.borrow().keys,
+            watched,
+            "holders watched at once"
+        );
+        verify(&mut lane, &key, loaded, 10);
         assert_eq!(lane.desired.borrow().keys, watched);
         assert!(extras(&mut lane, &[mint, gpa::CLOCK], Extras::new(), 0).is_empty());
 
@@ -1011,11 +1177,11 @@ mod tests {
         let loaded = [closed, moved, kept]
             .map(|pubkey| (pubkey, Arc::new(program_account(program, 7))))
             .to_vec();
-        load(&mut lane, &key, loaded, 10);
-        assert_eq!(
-            lane.desired.borrow().keys,
-            HashSet::from([closed, moved, kept])
-        );
+        load(&mut lane, &key, loaded.clone(), 10);
+        let watched = HashSet::from([closed, moved, kept, gpa::CLOCK]);
+        assert_eq!(lane.desired.borrow().keys, watched, "watched at once");
+        verify(&mut lane, &key, loaded, 10);
+        assert_eq!(lane.desired.borrow().keys, watched);
         let closed_account = Account {
             lamports: 0,
             ..program_account(program, 7)
@@ -1028,7 +1194,10 @@ mod tests {
         assert_eq!(accounts.len(), 1);
         assert_eq!(accounts[0].0, kept);
         lane.expire();
-        assert_eq!(lane.desired.borrow().keys, HashSet::from([kept]));
+        assert_eq!(
+            lane.desired.borrow().keys,
+            HashSet::from([kept, gpa::CLOCK])
+        );
     }
 
     #[tokio::test]
@@ -1036,15 +1205,24 @@ mod tests {
         let mut lane = lane();
         let program = Pubkey::new_unique();
         let key = gpa_key(program);
-        assert!(matches!(read(&mut lane, &key), GpaReply::Rpc));
-        assert!(lane.desired.borrow().owners.contains(&key));
-        lane.handle(Event::Session(1).into());
+        lane.set_session(1);
+        read(&mut lane, &key);
+        load(&mut lane, &key, Vec::new(), 5);
         lane.handle(Event::Session(0).into());
         assert!(lane.entries.is_empty());
         assert!(lane.desired.borrow().owners.is_empty());
         lane.set_session(2);
-        assert!(matches!(read(&mut lane, &key), GpaReply::Rpc));
-        // The seed result and the stream update below carry the old session 1.
+        assert!(matches!(
+            read(&mut lane, &key),
+            GpaReply::Load { session: 2 }
+        ));
+        // The loads and the stream update below carry the old session 1.
+        lane.handle(GpaCommand::Loaded {
+            session: 1,
+            key: key.clone(),
+            accounts: Vec::new(),
+            slot: 5,
+        });
         lane.entries.get_mut(&key).unwrap().state = GpaState::Seeding { min_slot: 5 };
         lane.handle(GpaCommand::Seeded {
             session: 1,
@@ -1058,13 +1236,21 @@ mod tests {
             account: update(stale, program_account(program, 7), 6),
         });
         assert!(lane.entries[&key].accounts.get(&stale).is_none());
-        assert!(matches!(read(&mut lane, &key), GpaReply::Rpc));
+        assert!(matches!(read(&mut lane, &key), GpaReply::Load { .. }));
     }
 
     #[tokio::test]
     async fn refusal_sends_reads_to_rpc_and_ttl_expires_entries() {
         let mut lane = lane();
         let key = gpa_key(Pubkey::new_unique());
+        let (reply, mut waiting) = oneshot::channel();
+        lane.handle(GpaCommand::Read {
+            key: key.clone(),
+            reply,
+        });
+        lane.handle(Event::Refused.into());
+        assert!(matches!(waiting.try_recv(), Ok(GpaReply::Rpc)));
+        lane.disabled_until = None;
         lane.set_session(1);
         read(&mut lane, &key);
         load(&mut lane, &key, Vec::new(), 10);

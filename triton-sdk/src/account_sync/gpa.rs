@@ -92,26 +92,26 @@ impl GpaKey {
     }
 }
 
-/// Where a cached query is on its way to a full RPC load.
+/// Where a cached query is on its way to the re-load that proves its owner filter was live.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum GpaState {
     /// Waits for the first stream update that came through the query's own owner filter.
     Waiting,
-    /// Loads from RPC at `min_slot` or later, the slot of that update.
-    Seeding {
-        min_slot: u64,
-    },
+    /// Re-loads from RPC at `min_slot` or later, the slot of that update.
+    Seeding { min_slot: u64 },
     /// RPC had not reached `min_slot`. The next stream update that completes it starts the load again.
-    Retry {
-        min_slot: u64,
-    },
-    Loaded,
+    Retry { min_slot: u64 },
+    /// The re-load is merged. No more re-loads until the TTL ends.
+    Verified,
 }
 
 /// The accounts of one cached query. Tombstones mark accounts that stopped matching.
 pub(super) struct GpaEntry {
     pub accounts: Cache<Arc<Account>>,
+    /// When the first load was merged, or when the entry was made before that. The TTL starts here.
     pub created: Instant,
+    /// True once a load is merged, so the entry serves hits.
+    pub loaded: bool,
     pub state: GpaState,
 }
 
@@ -120,6 +120,7 @@ impl GpaEntry {
         Self {
             accounts: Cache::default(),
             created: Instant::now(),
+            loaded: false,
             state: GpaState::Waiting,
         }
     }

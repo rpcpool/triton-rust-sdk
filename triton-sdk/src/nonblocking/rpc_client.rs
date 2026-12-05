@@ -18,7 +18,7 @@ use crate::account_sync::runtime::PreparedRead;
 use crate::account_sync::{
     cache::CachedAccount,
     gpa::{self, GpaKey},
-    gpa_lane::{Extras, GpaReply, ProgramAccounts},
+    gpa_lane::{self, Extras, GpaCommand, GpaReply, ProgramAccounts},
     lane::Command,
 };
 use crate::{
@@ -317,16 +317,42 @@ impl RpcClient<Configured> {
         let filters = config.filters.as_deref().unwrap_or_default();
         let key = GpaKey::new(*program, filters).ok()?;
         let commitment = self.gpa_commitment(config);
-        let reply = self
+        let (reply, commands) = self
             .mode
             .account_sync
-            .gpa_read(commitment, key)
+            .gpa_read(commitment, key.clone())
             .await
             .ok()?;
-        match reply {
-            GpaReply::Hit { accounts, slot } => Some(hit_answer(config, accounts, slot)),
-            GpaReply::Rpc => None,
-        }
+        let session = match reply {
+            GpaReply::Hit { accounts, slot } => return Some(hit_answer(config, accounts, slot)),
+            GpaReply::Load { session } => session,
+            GpaReply::Rpc => return None,
+        };
+        let min_slot = config.account_config.min_context_slot;
+        let loaded = self
+            .first_load(key, commitment, min_slot, session, &commands)
+            .await;
+        Some(loaded.and_then(|(accounts, slot)| hit_answer(config, accounts, slot)))
+    }
+
+    // Loads full data with the context slot, then hands the accounts to the lane.
+    async fn first_load(
+        &self,
+        key: GpaKey,
+        commitment: CommitmentConfig,
+        min_slot: Option<u64>,
+        session: u64,
+        commands: &tokio::sync::mpsc::Sender<GpaCommand>,
+    ) -> ClientResult<(ProgramAccounts, u64)> {
+        let (accounts, slot) = gpa_lane::load(&self.inner, &key, commitment, min_slot).await?;
+        let loaded = GpaCommand::Loaded {
+            session,
+            key,
+            accounts: accounts.clone(),
+            slot,
+        };
+        let _ = commands.send(loaded).await;
+        Ok((accounts, slot))
     }
 
     // Token data of the answer's mints, with mints and the Clock from the gPA lane.

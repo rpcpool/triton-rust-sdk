@@ -6,7 +6,7 @@ mod common;
 use std::{sync::Arc, time::Duration};
 
 use common::{DEFAULT_TTL, Env, Sdk, Shape};
-use solana_account_decoder_client_types::{UiAccountEncoding, UiDataSliceConfig};
+use solana_account_decoder_client_types::UiAccountEncoding;
 use solana_client::{
     client_error::ClientErrorKind,
     rpc_config::{RpcAccountInfoConfig, RpcProgramAccountsConfig},
@@ -21,8 +21,6 @@ const JITO_POOL_AUTHORITY: &str = "6iQKfEyhr3bZMotVkW6beNZz5CPAkiwvgV2CTje9pVSS"
 const SCALED_MINT: &str = "Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh";
 const SCALED_MINT_AUTHORITY: &str = "S7vYFFWH6BjJyEsdrPQpqpYTqLTrPRK6KW3VwsJuRaS";
 const TOKEN_2022: &str = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
-// A shape whose owner filter gets a matching update within a few seconds, so it seeds.
-const BUSY: &str = "10_";
 
 // Shapes run at once, on one client each, so the test takes about one shape's time.
 #[tokio::test]
@@ -53,41 +51,36 @@ async fn baseline_shapes_are_served_from_cache_and_match_rpc() {
     );
 }
 
-// Makes the first call and waits until the cache serves the shape.
-async fn seed(env: &Env, sdk: &Sdk, shape: &Shape) {
-    match common::first_call_then_seed(env, sdk, shape).await {
-        Ok(true) => {}
-        Ok(false) => panic!("{}: no owner filter update in time", shape.name),
-        Err(reason) => panic!("{}: {reason}", shape.name),
+// The first call makes one RPC call, and the next call is a cache hit.
+async fn first_call(env: &Env, sdk: &Sdk, shape: &Shape) {
+    if let Err(reason) = common::first_call_cached(env, sdk, shape).await {
+        panic!("{}: {reason}", shape.name);
     }
 }
 
 #[tokio::test]
-async fn sliced_first_call_seeds_the_full_query() {
+async fn sliced_load_serves_the_full_query_without_rpc() {
     let env = Env::load().await;
-    let full = common::shape(BUSY);
-    let mut sliced = common::shape(BUSY);
-    sliced.config.account_config.data_slice = Some(UiDataSliceConfig {
-        offset: 0,
-        length: 8,
-    });
+    let sliced = common::shape("04_");
+    let mut full = common::shape("04_");
+    full.config.account_config.data_slice = None;
+    assert!(sliced.config.account_config.data_slice.is_some());
     assert_eq!(
         full.config.account_config.encoding,
         Some(UiAccountEncoding::Base64)
     );
     let sdk = Sdk::new(&env, DEFAULT_TTL);
-    // The sliced call goes to RPC; the seed load reads full data, so the full query then
-    // makes no RPC call.
-    seed(&env, &sdk, &sliced).await;
+    // The sliced first call loads full data, so the full query then makes no RPC call.
+    first_call(&env, &sdk, &sliced).await;
     if let Err(reason) = common::check_hits(&env, &sdk, &full).await {
         panic!("full query after a sliced first call: {reason}");
     }
+    assert_eq!(sdk.gpa_calls(), 1);
     sdk.close().await;
 }
 
-// This holder query is quiet, so it often stays on RPC; the lane unit tests cover the cached path.
 #[tokio::test]
-async fn json_parsed_scaled_ui_amount_mint_matches_rpc() {
+async fn json_parsed_scaled_ui_amount_mint_is_served_from_cache() {
     let env = Env::load().await;
     let key = |text: &str| text.parse::<Pubkey>().unwrap().to_bytes().to_vec();
     let shape = Shape {
@@ -114,34 +107,29 @@ async fn json_parsed_scaled_ui_amount_mint_matches_rpc() {
 }
 
 #[tokio::test]
-async fn ttl_expiry_goes_to_rpc_then_seeds_again() {
+async fn ttl_expiry_reloads_from_rpc_once() {
     let env = Env::load().await;
-    let shape = common::shape(BUSY);
-    let ttl = Duration::from_secs(10);
+    let shape = common::shape("02_");
+    let ttl = Duration::from_secs(3);
     let sdk = Sdk::new(&env, ttl);
-    // One RPC call for the first call, then the seed load.
-    seed(&env, &sdk, &shape).await;
-    let seeded = sdk.gpa_calls();
+    first_call(&env, &sdk, &shape).await;
     for _ in 0..3 {
         env.ok(sdk.gpa(&shape, &shape.config).await);
     }
-    assert_eq!(
-        sdk.gpa_calls(),
-        seeded,
-        "calls inside one TTL make no RPC call"
-    );
+    assert_eq!(sdk.gpa_calls(), 1, "calls inside one TTL make no RPC call");
     tokio::time::sleep(ttl).await;
-    // After the TTL the next call goes to RPC again, and a new seed load follows.
-    seed(&env, &sdk, &shape).await;
+    // After the TTL the next call loads from RPC once more and is cached again.
+    first_call(&env, &sdk, &shape).await;
+    assert_eq!(sdk.gpa_calls(), 2, "one load after the TTL");
     sdk.close().await;
 }
 
 #[tokio::test]
 async fn min_context_slot_above_the_stream_returns_the_rpc_error() {
     let env = Env::load().await;
-    let shape = common::shape(BUSY);
+    let shape = common::shape("07_");
     let sdk = Sdk::new(&env, DEFAULT_TTL);
-    seed(&env, &sdk, &shape).await;
+    first_call(&env, &sdk, &shape).await;
     let seeded = sdk.gpa_calls();
     let mut config = env.live_config(&shape.config).await.unwrap();
     let slot = env.slot(CommitmentConfig::confirmed()).await.unwrap();
