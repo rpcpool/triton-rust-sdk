@@ -100,7 +100,8 @@ impl AccountSyncRuntime {
             .is_some()
     }
 
-    /// Asks the gPA lane how to serve a program query. Waits up to `cache_miss_wait` for the stream.
+    /// Asks the gPA lane how to serve a program query. Before the lane's first stream session,
+    /// waits up to `cache_miss_wait` for it.
     ///
     /// # Arguments
     /// * `commitment` - selects the gPA lane, which starts on first use.
@@ -110,7 +111,7 @@ impl AccountSyncRuntime {
     /// The lane's reply and its command sender, for `GpaCommand::Loaded`.
     ///
     /// # Errors
-    /// When the runtime is closed or the stream does not start in time.
+    /// When the runtime is closed or the lane stopped.
     pub async fn gpa_read(
         &self,
         commitment: CommitmentConfig,

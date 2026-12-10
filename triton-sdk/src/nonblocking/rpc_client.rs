@@ -168,13 +168,13 @@ impl RpcClient<Configured> {
                 }
                 let response = rpc.await;
                 if let Ok(response) = &response {
-                    record(&commands, *pubkey, response.value.clone(), response.context.slot).await;
+                    record(&commands, vec![(*pubkey, response.value.clone())], response.context.slot).await;
                 }
                 response
             }
             response = &mut rpc => {
                 if let Ok(response) = &response {
-                    record(&commands, *pubkey, response.value.clone(), response.context.slot).await;
+                    record(&commands, vec![(*pubkey, response.value.clone())], response.context.slot).await;
                 }
                 response
             }
@@ -432,11 +432,10 @@ fn buffered_multiple(values: Vec<CachedAccount>) -> Option<Response<Vec<Option<A
 
 async fn record(
     commands: &tokio::sync::mpsc::Sender<Command>,
-    key: Pubkey,
-    account: Option<Account>,
+    accounts: Vec<(Pubkey, Option<Account>)>,
     slot: u64,
 ) {
-    let _ = commands.send(Command::Rpc { key, account, slot }).await;
+    let _ = commands.send(Command::Rpc { accounts, slot }).await;
 }
 
 async fn record_multiple(
@@ -450,9 +449,8 @@ async fn record_multiple(
     if response.value.len() != keys.len() {
         return;
     }
-    for (key, account) in keys.iter().zip(&response.value) {
-        record(commands, *key, account.clone(), response.context.slot).await;
-    }
+    let accounts = keys.iter().copied().zip(response.value.clone()).collect();
+    record(commands, accounts, response.context.slot).await;
 }
 
 impl<Mode> Deref for RpcClient<Mode> {
@@ -480,11 +478,19 @@ mod tests {
         mock_configured("succeeds", keys)
     }
 
+    // A listener that never answers, so the stream neither starts nor ends during a test.
+    fn silent_endpoint() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::mem::forget(listener);
+        format!("http://{address}")
+    }
+
     // "fails" makes every mock RPC call return an error.
     fn mock_configured(mock: &str, keys: &[Pubkey]) -> RpcClient<Configured> {
         RpcClient::from_inner(SolanaRpcClient::new_mock(mock.into()))
             .with_account_sync(AccountSyncConfig {
-                endpoint: "http://127.0.0.1:9".into(),
+                endpoint: silent_endpoint(),
                 pinned_accounts: keys.iter().copied().collect(),
                 automatic_subscriptions: false,
                 ..Default::default()
@@ -504,7 +510,35 @@ mod tests {
             .prepare(CommitmentConfig::finalized(), vec![key])
             .await
             .unwrap();
-        record(&prepared.commands, key, account, slot).await;
+        start_session(&prepared.commands).await;
+        record(&prepared.commands, vec![(key, account)], slot).await;
+    }
+
+    // Stands in for a live stream: the lane caches only while a session is up.
+    async fn start_session(commands: &tokio::sync::mpsc::Sender<Command>) {
+        commands.send(Command::Session(1)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn multiple_rpc_answer_reaches_the_lane_as_one_command() {
+        let (commands, mut receiver) = tokio::sync::mpsc::channel(1);
+        let keys = [Pubkey::new_unique(), Pubkey::new_unique()];
+        let response = Ok(Response {
+            context: RpcResponseContext::new(9),
+            value: vec![None, Some(Account::default())],
+        });
+        let recorded = record_multiple(&commands, &keys, &response);
+        tokio::time::timeout(Duration::from_secs(1), recorded)
+            .await
+            .expect("one send fits the channel");
+        let Some(Command::Rpc { accounts, slot }) = receiver.recv().await else {
+            panic!("want one RPC command");
+        };
+        assert_eq!(slot, 9);
+        assert_eq!(
+            accounts,
+            vec![(keys[0], None), (keys[1], Some(Account::default()))]
+        );
     }
 
     #[test]
@@ -590,14 +624,14 @@ mod tests {
             lamports: 42,
             ..Default::default()
         };
-        seed(&client, keys[0], Some(account.clone()), 12).await;
-        let requested = [keys[0], keys[1], keys[0]];
         let response = client
             .get_multiple_accounts_with_commitment(&keys, CommitmentConfig::finalized())
             .await
             .unwrap();
         assert_eq!(response.context.slot, 1);
         assert_eq!(response.value, vec![None, None]);
+        let requested = [keys[0], keys[1], keys[0]];
+        seed(&client, keys[0], Some(account.clone()), 12).await;
         seed(&client, keys[1], None, 7).await;
         let response = client
             .get_multiple_accounts_with_commitment(&requested, CommitmentConfig::finalized())
@@ -680,7 +714,13 @@ mod tests {
             .prepare(commitment, vec![second])
             .await
             .unwrap();
-        record(&prepared.commands, second, Some(account.clone()), 13).await;
+        start_session(&prepared.commands).await;
+        record(
+            &prepared.commands,
+            vec![(second, Some(account.clone()))],
+            13,
+        )
+        .await;
         assert_eq!(
             client
                 .get_account_with_commitment(&second, commitment)
@@ -788,7 +828,7 @@ mod tests {
         let inner = SolanaRpcClient::new_mock_with_mocks("succeeds".into(), mocks);
         let client = RpcClient::from_inner(inner)
             .with_account_sync(AccountSyncConfig {
-                endpoint: "http://127.0.0.1:9".into(),
+                endpoint: silent_endpoint(),
                 pinned_accounts: [mint, gpa::CLOCK].into(),
                 automatic_subscriptions: false,
                 ..Default::default()

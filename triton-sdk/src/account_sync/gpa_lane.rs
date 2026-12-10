@@ -107,16 +107,19 @@ struct GpaLane {
     // Mints and the Clock that jsonParsed answers read, kept from this lane's stream.
     extras: Cache<Account>,
     extra_keys: HashSet<Pubkey>,
-    // Reads that wait for the stream session before they load.
-    waiters: Vec<oneshot::Sender<GpaReply>>,
     disabled_until: Option<Instant>,
     max_slot: u64,
     session: u64,
+    // True once a stream session has started. Before that, reads wait for the first one.
+    connected: bool,
+    waiters: Vec<oneshot::Sender<GpaReply>>,
     desired: watch::Sender<Desired>,
     // Re-loads read RPC at this commitment and report back on `commands`.
     rpc: Arc<SolanaRpcClient>,
     commitment: CommitmentConfig,
     commands: mpsc::Sender<GpaCommand>,
+    // Stops re-loads still running when the lane closes.
+    cancel: CancellationToken,
 }
 
 pub(super) fn spawn(
@@ -127,9 +130,16 @@ pub(super) fn spawn(
 ) -> (mpsc::Sender<GpaCommand>, JoinHandle<()>) {
     let (commands, receiver) = mpsc::channel(256);
     let (desired, desired_rx) = watch::channel(Desired::default());
-    let lane = GpaLane::new(config.clone(), commitment, rpc, desired, commands.clone());
-    let transport_task = tokio::spawn(transport::run(
+    let lane = GpaLane::new(
         config,
+        commitment,
+        rpc,
+        desired,
+        commands.clone(),
+        cancel.child_token(),
+    );
+    let transport_task = tokio::spawn(transport::run(
+        lane.config.clone(),
         commitment,
         desired_rx,
         commands.clone(),
@@ -144,26 +154,31 @@ pub(super) fn spawn(
 }
 
 impl GpaLane {
+    // The gPA stream never watches pinned accounts, so the lane drops the pinned set.
     fn new(
-        config: AccountSyncConfig,
+        mut config: AccountSyncConfig,
         commitment: CommitmentConfig,
         rpc: Arc<SolanaRpcClient>,
         desired: watch::Sender<Desired>,
         commands: mpsc::Sender<GpaCommand>,
+        cancel: CancellationToken,
     ) -> Self {
+        config.pinned_accounts = HashSet::new();
         Self {
             config,
             entries: HashMap::new(),
             extras: Cache::default(),
             extra_keys: HashSet::new(),
-            waiters: Vec::new(),
             disabled_until: None,
             max_slot: 0,
             session: 0,
+            connected: false,
+            waiters: Vec::new(),
             desired,
             rpc,
             commitment,
             commands,
+            cancel,
         }
     }
 
@@ -215,7 +230,7 @@ impl GpaLane {
         self.config.gpa.clone().unwrap_or_default().ttl
     }
 
-    // A miss subscribes the query's owner filter, and the caller loads it once the stream is up.
+    // A miss subscribes the query's owner filter. Until the stream is up, calls go to RPC.
     // Every read marks the entry as read now.
     fn read(&mut self, key: GpaKey, reply: oneshot::Sender<GpaReply>) {
         let now = Instant::now();
@@ -237,13 +252,13 @@ impl GpaLane {
             self.entries.insert(key, GpaEntry::new());
             self.refresh_desired();
         }
-        if self.session == 0 {
-            self.waiters.push(reply);
-        } else {
-            let _ = reply.send(GpaReply::Load {
-                session: self.session,
-            });
-        }
+        // The first connection is waited for; a lost session sends the call to RPC at once.
+        let answer = match (self.session, self.connected) {
+            (0, false) => return self.waiters.push(reply),
+            (0, true) => GpaReply::Rpc,
+            (session, _) => GpaReply::Load { session },
+        };
+        let _ = reply.send(answer);
     }
 
     // The newest slot wins, as for stream updates. Seeds no entry needs are dropped after the reply.
@@ -412,10 +427,14 @@ impl GpaLane {
         let rpc = self.rpc.clone();
         let commands = self.commands.clone();
         let (session, commitment) = (self.session, self.commitment);
+        let cancel = self.cancel.clone();
         tokio::spawn(async move {
-            let loaded = load(&rpc, &key, commitment, Some(min_slot))
-                .await
-                .map_err(|error| seed_failure(&error));
+            let loaded = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                loaded = load(&rpc, &key, commitment, Some(min_slot)) => loaded,
+            };
+            let loaded = loaded.map_err(|error| seed_failure(&error));
             let seeded = GpaCommand::Seeded {
                 session,
                 key,
@@ -479,10 +498,13 @@ impl GpaLane {
         }
         self.session = session;
         if session == 0 {
+            // With no cached query the transport closes the stream on purpose; then reads wait again.
+            self.connected = !self.entries.is_empty();
             self.entries.clear();
             self.refresh_desired();
             return;
         }
+        self.connected = true;
         for waiter in self.waiters.drain(..) {
             let _ = waiter.send(GpaReply::Load { session });
         }
@@ -629,13 +651,29 @@ mod tests {
     fn lane_with(rpc: SolanaRpcClient) -> (GpaLane, mpsc::Receiver<GpaCommand>) {
         let config = AccountSyncConfig {
             endpoint: "http://localhost:10000".into(),
+            pinned_accounts: HashSet::from([Pubkey::new_unique()]),
             ..Default::default()
         };
         let (desired, _watcher) = watch::channel(Desired::default());
         let (commands, receiver) = mpsc::channel(8);
         let commitment = CommitmentConfig::confirmed();
-        let lane = GpaLane::new(config, commitment, Arc::new(rpc), desired, commands);
+        let cancel = CancellationToken::new();
+        let lane = GpaLane::new(config, commitment, Arc::new(rpc), desired, commands, cancel);
         (lane, receiver)
+    }
+
+    #[test]
+    fn lane_config_holds_no_pinned_accounts() {
+        assert!(lane().config.pinned_accounts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn closed_lane_stops_its_reloads() {
+        let (lane, mut results) = lane_with(SolanaRpcClient::new_mock("fails".into()));
+        lane.cancel.cancel();
+        lane.spawn_seed(gpa_key(Pubkey::new_unique()), 5);
+        drop(lane);
+        assert!(results.recv().await.is_none(), "no result after close");
     }
 
     fn gpa_key(program: Pubkey) -> GpaKey {
@@ -758,19 +796,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn first_read_waits_for_the_stream_session() {
+    async fn first_read_waits_for_the_first_session_and_a_lost_session_goes_to_rpc() {
         let mut lane = lane();
         let key = gpa_key(Pubkey::new_unique());
-        let (reply, mut response) = oneshot::channel();
+        let (reply, mut waiting) = oneshot::channel();
         lane.handle(GpaCommand::Read {
             key: key.clone(),
             reply,
         });
-        assert!(response.try_recv().is_err());
+        assert!(waiting.try_recv().is_err(), "waits for the first session");
+        assert!(lane.desired.borrow().owners.contains(&key));
         lane.handle(Event::Session(1).into());
         assert!(matches!(
-            response.try_recv(),
+            waiting.try_recv(),
             Ok(GpaReply::Load { session: 1 })
+        ));
+        lane.handle(Event::Session(0).into());
+        assert!(
+            matches!(read(&mut lane, &key), GpaReply::Rpc),
+            "a lost session goes to RPC at once"
+        );
+        assert!(lane.desired.borrow().owners.contains(&key));
+    }
+
+    #[tokio::test]
+    async fn idle_stream_close_makes_the_next_read_wait_for_a_session() {
+        let mut lane = lane();
+        lane.set_session(1);
+        lane.handle(Event::Session(0).into());
+        let key = gpa_key(Pubkey::new_unique());
+        let (reply, mut waiting) = oneshot::channel();
+        lane.handle(GpaCommand::Read {
+            key: key.clone(),
+            reply,
+        });
+        assert!(
+            waiting.try_recv().is_err(),
+            "a close with nothing cached is not a lost session"
+        );
+        lane.handle(Event::Session(2).into());
+        assert!(matches!(
+            waiting.try_recv(),
+            Ok(GpaReply::Load { session: 2 })
         ));
     }
 
@@ -1240,13 +1307,10 @@ mod tests {
     async fn refusal_sends_reads_to_rpc_and_ttl_expires_entries() {
         let mut lane = lane();
         let key = gpa_key(Pubkey::new_unique());
-        let (reply, mut waiting) = oneshot::channel();
-        lane.handle(GpaCommand::Read {
-            key: key.clone(),
-            reply,
-        });
+        lane.set_session(1);
+        read(&mut lane, &key);
         lane.handle(Event::Refused.into());
-        assert!(matches!(waiting.try_recv(), Ok(GpaReply::Rpc)));
+        assert!(lane.entries.is_empty());
         lane.disabled_until = None;
         lane.set_session(1);
         read(&mut lane, &key);

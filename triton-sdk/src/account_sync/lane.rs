@@ -26,9 +26,9 @@ pub(crate) enum Command {
         ready: oneshot::Sender<()>,
         result: oneshot::Sender<Vec<CachedAccount>>,
     },
+    /// The accounts of one RPC answer, all read at `slot`.
     Rpc {
-        key: Pubkey,
-        account: Option<Account>,
+        accounts: Vec<(Pubkey, Option<Account>)>,
         slot: u64,
     },
     Snapshot {
@@ -82,24 +82,18 @@ pub(super) fn spawn(
 ) -> (mpsc::Sender<Command>, JoinHandle<()>) {
     let (commands, receiver) = mpsc::channel(256);
     let (desired, desired_rx) = watch::channel(Desired::default());
-    let lane = Lane {
-        pinned: config.pinned_accounts.clone(),
-        config: config.clone(),
+    let lane = Lane::new(
+        config,
         commitment,
         inner,
-        commands: commands.clone(),
-        cache: Cache::default(),
-        dynamic: HashMap::new(),
-        snapshots: HashSet::new(),
-        waiters: Vec::new(),
+        commands.clone(),
         desired,
-        session: 0,
-        cancel: cancel.clone(),
-    };
+        cancel.clone(),
+    );
     let transport_cancel = cancel.child_token();
     let transport_commands = commands.clone();
     let transport_task = tokio::spawn(transport::run(
-        config,
+        lane.config.clone(),
         commitment,
         desired_rx,
         transport_commands,
@@ -114,6 +108,31 @@ pub(super) fn spawn(
 }
 
 impl Lane {
+    // The pinned set moves out of the stored config into `pinned`, so the lane holds one copy.
+    fn new(
+        mut config: AccountSyncConfig,
+        commitment: CommitmentConfig,
+        inner: Arc<SolanaRpcClient>,
+        commands: mpsc::Sender<Command>,
+        desired: watch::Sender<Desired>,
+        cancel: CancellationToken,
+    ) -> Self {
+        Self {
+            pinned: std::mem::take(&mut config.pinned_accounts),
+            config,
+            commitment,
+            inner,
+            commands,
+            cache: Cache::default(),
+            dynamic: HashMap::new(),
+            snapshots: HashSet::new(),
+            waiters: Vec::new(),
+            desired,
+            session: 0,
+            cancel,
+        }
+    }
+
     async fn run(mut self, mut receiver: mpsc::Receiver<Command>, cancel: CancellationToken) {
         self.refresh_desired();
         let mut refresh = interval(self.config.subscription_refresh);
@@ -136,7 +155,7 @@ impl Lane {
                 ready,
                 result,
             } => self.read(keys, ready, result),
-            Command::Rpc { key, account, slot } => self.write_rpc(key, account, slot),
+            Command::Rpc { accounts, slot } => self.write_rpc_batch(accounts, slot),
             Command::Snapshot { key, entry } => {
                 self.snapshots.remove(&key);
                 if let Some(entry) = entry {
@@ -212,12 +231,18 @@ impl Lane {
     fn stream(&mut self, update: StreamAccount) {
         let key = update.key;
         let entry = CachedAccount {
-            account: Some(update.account),
+            account: (update.account.lamports > 0).then_some(update.account),
             slot: update.slot,
             version: update.version,
             stream: true,
         };
         self.write(key, entry);
+    }
+
+    fn write_rpc_batch(&mut self, accounts: Vec<(Pubkey, Option<Account>)>, slot: u64) {
+        for (key, account) in accounts {
+            self.write_rpc(key, account, slot);
+        }
     }
 
     fn write_rpc(&mut self, key: Pubkey, account: Option<Account>, slot: u64) {
@@ -230,8 +255,9 @@ impl Lane {
         self.write(key, entry);
     }
 
+    // Without a live stream nothing keeps an entry fresh, so nothing is cached.
     fn write(&mut self, key: Pubkey, entry: CachedAccount) {
-        if !self.wanted(&key) || !self.cache.write(key, entry) {
+        if self.session == 0 || !self.wanted(&key) || !self.cache.write(key, entry) {
             return;
         }
         let waiters = std::mem::take(&mut self.waiters);
@@ -248,6 +274,9 @@ impl Lane {
     }
 
     fn complete(&self, keys: &[Pubkey]) -> Option<Vec<CachedAccount>> {
+        if !keys.iter().all(|key| self.cache.get(key).is_some()) {
+            return None;
+        }
         keys.iter()
             .map(|key| self.cache.get(key).cloned())
             .collect()
@@ -346,20 +375,63 @@ mod tests {
         };
         let (commands, _receiver) = mpsc::channel(256);
         let (desired, _watcher) = watch::channel(Desired::default());
-        Lane {
+        Lane::new(
             config,
-            commitment: CommitmentConfig::finalized(),
-            inner: Arc::new(SolanaRpcClient::new_mock("succeeds".into())),
+            CommitmentConfig::finalized(),
+            Arc::new(SolanaRpcClient::new_mock("succeeds".into())),
             commands,
-            cache: Cache::default(),
-            pinned: HashSet::new(),
-            dynamic: HashMap::new(),
-            snapshots: HashSet::new(),
-            waiters: Vec::new(),
             desired,
-            session: 0,
-            cancel: CancellationToken::new(),
-        }
+            CancellationToken::new(),
+        )
+    }
+
+    #[test]
+    fn new_moves_the_pinned_set_out_of_the_config() {
+        let key = Pubkey::new_unique();
+        let config = AccountSyncConfig {
+            pinned_accounts: HashSet::from([key]),
+            ..lane().config
+        };
+        let (commands, _receiver) = mpsc::channel(1);
+        let (desired, _watcher) = watch::channel(Desired::default());
+        let inner = Arc::new(SolanaRpcClient::new_mock("succeeds".into()));
+        let lane = Lane::new(
+            config,
+            CommitmentConfig::finalized(),
+            inner,
+            commands,
+            desired,
+            CancellationToken::new(),
+        );
+        assert_eq!(lane.pinned, HashSet::from([key]));
+        assert!(lane.config.pinned_accounts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rpc_results_are_not_cached_without_a_stream_session() {
+        let mut lane = lane();
+        let key = Pubkey::new_unique();
+        lane.set_pinned(HashSet::from([key]));
+        lane.write_rpc(key, None, 1);
+        assert!(lane.cache.get(&key).is_none());
+        lane.set_session(1);
+        lane.write_rpc(key, None, 1);
+        assert!(lane.cache.get(&key).is_some());
+    }
+
+    #[tokio::test]
+    async fn closed_stream_account_is_cached_as_missing() {
+        let mut lane = lane();
+        let key = Pubkey::new_unique();
+        lane.set_pinned(HashSet::from([key]));
+        lane.set_session(1);
+        lane.stream(StreamAccount {
+            key,
+            account: Account::default(),
+            slot: 5,
+            version: 1,
+        });
+        assert!(lane.cache.get(&key).unwrap().account.is_none());
     }
 
     #[tokio::test]
@@ -381,6 +453,7 @@ mod tests {
     #[tokio::test]
     async fn duplicates_renew_one_dynamic_subscription() {
         let mut lane = lane();
+        lane.set_session(1);
         let key = Pubkey::new_unique();
         let (ready_tx, ready_rx) = oneshot::channel();
         let (result_tx, _result_rx) = oneshot::channel();
@@ -403,6 +476,7 @@ mod tests {
         let mut lane = lane();
         let key = Pubkey::new_unique();
         lane.set_pinned(HashSet::from([key]));
+        lane.set_session(1);
         lane.write_rpc(key, None, 1);
         lane.dynamic
             .insert(key, Instant::now() - std::time::Duration::from_secs(1));
@@ -498,12 +572,12 @@ mod tests {
         let key = Pubkey::new_unique();
         lane.set_pinned(HashSet::from([key]));
         lane.set_session(1);
+        let account = Account {
+            lamports: 11,
+            ..Default::default()
+        };
         lane.handle(Command::Rpc {
-            key,
-            account: Some(Account {
-                lamports: 11,
-                ..Default::default()
-            }),
+            accounts: vec![(key, Some(account))],
             slot: 12,
         });
         assert_eq!(lane.cache.get(&key).unwrap().slot, 12);
@@ -556,6 +630,7 @@ mod tests {
         let first = Pubkey::new_unique();
         let second = Pubkey::new_unique();
         lane.set_pinned(HashSet::from([first, second]));
+        lane.set_session(1);
         let account = Account {
             lamports: 42,
             ..Default::default()
@@ -587,6 +662,7 @@ mod tests {
         lane.set_pinned(HashSet::from([key]));
         lane.dynamic
             .insert(key, Instant::now() + std::time::Duration::from_secs(60));
+        lane.set_session(1);
         lane.write_rpc(key, None, 1);
         lane.set_pinned(HashSet::new());
         assert!(lane.cache.get(&key).is_some());
