@@ -22,7 +22,7 @@ use solana_rpc_client_api::{
 use tokio::{
     sync::{mpsc, oneshot, watch},
     task::JoinHandle,
-    time::{Instant, interval},
+    time::{Instant, MissedTickBehavior, interval},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -31,7 +31,7 @@ use super::{
     gpa::{self, GpaEntry, GpaKey, GpaState},
     transport::{self, Desired, Event, StreamAccount},
 };
-use crate::config::AccountSyncConfig;
+use crate::{config::AccountSyncConfig, stats::GpaStats};
 
 pub(crate) type ProgramAccounts = Vec<(Pubkey, Arc<Account>)>;
 /// Mint and Clock accounts by key. `None` marks an account that does not exist.
@@ -120,15 +120,34 @@ struct GpaLane {
     commands: mpsc::Sender<GpaCommand>,
     // Stops re-loads still running when the lane closes.
     cancel: CancellationToken,
+    stats: watch::Sender<GpaStats>,
 }
 
+/// Starts the gPA lane for one commitment and its stream transport.
+///
+/// # Arguments
+/// * `config` - the account-sync settings.
+/// * `commitment` - the commitment the lane serves.
+/// * `rpc` - the RPC client for re-loads.
+/// * `cancel` - stops the lane, its re-loads and its transport.
+///
+/// # Returns
+/// The lane's command sender, the receiver of its [`GpaStats`], and the lane task.
 pub(super) fn spawn(
     config: AccountSyncConfig,
     commitment: CommitmentConfig,
     rpc: Arc<SolanaRpcClient>,
     cancel: CancellationToken,
-) -> (mpsc::Sender<GpaCommand>, JoinHandle<()>) {
+) -> (
+    mpsc::Sender<GpaCommand>,
+    watch::Receiver<GpaStats>,
+    JoinHandle<()>,
+) {
     let (commands, receiver) = mpsc::channel(256);
+    let (stats, stats_rx) = watch::channel(GpaStats {
+        commitment,
+        ..Default::default()
+    });
     let (desired, desired_rx) = watch::channel(Desired::default());
     let lane = GpaLane::new(
         config,
@@ -137,6 +156,7 @@ pub(super) fn spawn(
         desired,
         commands.clone(),
         cancel.child_token(),
+        stats,
     );
     let transport_task = tokio::spawn(transport::run(
         lane.config.clone(),
@@ -150,7 +170,7 @@ pub(super) fn spawn(
         transport_task.abort();
         let _ = transport_task.await;
     });
-    (commands, task)
+    (commands, stats_rx, task)
 }
 
 impl GpaLane {
@@ -162,6 +182,7 @@ impl GpaLane {
         desired: watch::Sender<Desired>,
         commands: mpsc::Sender<GpaCommand>,
         cancel: CancellationToken,
+        stats: watch::Sender<GpaStats>,
     ) -> Self {
         config.pinned_accounts = HashSet::new();
         Self {
@@ -179,15 +200,20 @@ impl GpaLane {
             commitment,
             commands,
             cancel,
+            stats,
         }
     }
 
+    // The stats interval ticks at once, so the lane publishes its stats at start too.
     async fn run(mut self, mut receiver: mpsc::Receiver<GpaCommand>, cancel: CancellationToken) {
         let mut refresh = interval(self.config.subscription_refresh);
+        let mut stats = interval(Duration::from_millis(self.config.cache_stats_interval_ms));
+        stats.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 _ = refresh.tick() => self.expire(),
+                _ = stats.tick() => self.publish_stats(),
                 command = receiver.recv() => match command {
                     Some(command) => self.handle(command),
                     None => break,
@@ -352,6 +378,25 @@ impl GpaLane {
         self.entries.retain(|_, entry| entry.last_read + ttl > now);
         self.waiters.retain(|waiter| !waiter.is_closed());
         self.refresh_desired();
+    }
+
+    /// Counts what the lane's queries cache now. Mints and the Clock are not counted.
+    ///
+    /// # Returns
+    /// The [`GpaStats`] of the lane. An account two queries hold counts twice.
+    fn stats(&self) -> GpaStats {
+        let caches = self.entries.values().map(|entry| &entry.accounts);
+        GpaStats {
+            commitment: self.commitment,
+            queries: self.entries.len(),
+            accounts: caches.clone().map(Cache::live_len).sum(),
+            data_bytes: caches.map(Cache::data_bytes).sum(),
+            queued_commands: 0,
+        }
+    }
+
+    fn publish_stats(&self) {
+        self.stats.send_replace(self.stats());
     }
 
     // Upserts matching accounts and marks a tracked account that no longer matches.
@@ -658,13 +703,123 @@ mod tests {
         let (commands, receiver) = mpsc::channel(8);
         let commitment = CommitmentConfig::confirmed();
         let cancel = CancellationToken::new();
-        let lane = GpaLane::new(config, commitment, Arc::new(rpc), desired, commands, cancel);
+        let (stats, _) = watch::channel(GpaStats::default());
+        let rpc = Arc::new(rpc);
+        let lane = GpaLane::new(config, commitment, rpc, desired, commands, cancel, stats);
         (lane, receiver)
+    }
+
+    // Hands the lane a new stats channel and returns its receiver.
+    fn watch_stats(lane: &mut GpaLane) -> watch::Receiver<GpaStats> {
+        let (stats, published) = watch::channel(GpaStats::default());
+        lane.stats = stats;
+        published
+    }
+
+    fn gpa_stats(queries: usize, accounts: usize, data_bytes: u64) -> GpaStats {
+        GpaStats {
+            commitment: CommitmentConfig::confirmed(),
+            queries,
+            accounts,
+            data_bytes,
+            queued_commands: 0,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stats_count_live_accounts_of_each_query() {
+        let mut lane = lane();
+        let published = watch_stats(&mut lane);
+        let program = Pubkey::new_unique();
+        let data_size = solana_rpc_client_api::filter::RpcFilterType::DataSize(2);
+        let (first, second) = (
+            gpa_key(program),
+            GpaKey::new(program, &[data_size]).unwrap(),
+        );
+        let (shared, closed) = (Pubkey::new_unique(), Pubkey::new_unique());
+        lane.set_session(1);
+        for key in [&first, &second] {
+            read(&mut lane, key);
+            let accounts = [shared, closed]
+                .map(|pubkey| (pubkey, Arc::new(program_account(program, 7))))
+                .to_vec();
+            load(&mut lane, key, accounts, 10);
+        }
+        let gone = Account {
+            lamports: 0,
+            ..program_account(program, 7)
+        };
+        lane.stream(update(closed, gone, 11));
+        lane.stream(update(gpa::CLOCK, clock_account(0), 12));
+        assert_eq!(lane.extras.live_len(), 1, "the Clock is cached as an extra");
+        lane.publish_stats();
+        // Both queries hold `shared`, so it counts twice. Tombstones and the Clock do not count.
+        assert_eq!(*published.borrow(), gpa_stats(2, 2, 4));
+
+        tokio::time::advance(lane.ttl() / 2).await;
+        read(&mut lane, &second);
+        tokio::time::advance(lane.ttl() / 2).await;
+        lane.expire();
+        lane.publish_stats();
+        assert_eq!(
+            *published.borrow(),
+            gpa_stats(1, 1, 2),
+            "the expired query drops out"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_publishes_stats_at_start_and_on_each_interval() {
+        let (mut lane, receiver) = lane_with(SolanaRpcClient::new_mock("fails".into()));
+        lane.config.cache_stats_interval_ms = 250;
+        let mut published = watch_stats(&mut lane);
+        let commands = lane.commands.clone();
+        let cancel = CancellationToken::new();
+        let begin = Instant::now();
+        let task = tokio::spawn(lane.run(receiver, cancel.clone()));
+        published.changed().await.unwrap();
+        assert_eq!(*published.borrow_and_update(), gpa_stats(0, 0, 0));
+        assert_eq!(
+            begin.elapsed(),
+            Duration::ZERO,
+            "the first publish is at start"
+        );
+        let (reply, _response) = oneshot::channel();
+        let key = gpa_key(Pubkey::new_unique());
+        commands
+            .send(GpaCommand::Read { key, reply })
+            .await
+            .unwrap();
+        let start = Instant::now();
+        published.changed().await.unwrap();
+        assert_eq!(*published.borrow(), gpa_stats(1, 0, 0));
+        assert_eq!(start.elapsed(), Duration::from_millis(250));
+        cancel.cancel();
+        task.await.unwrap();
     }
 
     #[test]
     fn lane_config_holds_no_pinned_accounts() {
         assert!(lane().config.pinned_accounts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn spawn_publishes_stats_for_its_commitment() {
+        let cancel = CancellationToken::new();
+        let commitment = CommitmentConfig::processed();
+        let (_commands, stats, task) = spawn(
+            lane().config,
+            commitment,
+            Arc::new(SolanaRpcClient::new_mock("fails".into())),
+            cancel.clone(),
+        );
+        let expected = GpaStats {
+            commitment,
+            ..Default::default()
+        };
+        assert_eq!(*stats.borrow(), expected);
+        cancel.cancel();
+        task.await.unwrap();
     }
 
     #[tokio::test]

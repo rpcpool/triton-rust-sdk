@@ -11,7 +11,7 @@ use solana_client::nonblocking::rpc_client::RpcClient as SolanaRpcClient;
 use solana_commitment_config::CommitmentConfig;
 use solana_pubkey::Pubkey;
 use tokio::{
-    sync::{Mutex, mpsc, oneshot},
+    sync::{Mutex, mpsc, oneshot, watch},
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
@@ -22,20 +22,29 @@ use super::{
     gpa_lane::{self, Extras, GpaCommand, GpaReply},
     lane::{self, Command},
 };
-use crate::{config::AccountSyncConfig, error::AccountSyncError};
+use crate::{
+    config::AccountSyncConfig,
+    error::AccountSyncError,
+    stats::{AccountStats, CacheStats, GpaStats},
+};
 
-struct LaneHandle<C> {
+/// A started lane: its command sender, its latest published stats `S`, and its task.
+struct LaneHandle<C, S> {
     commands: mpsc::Sender<C>,
+    stats: watch::Receiver<S>,
     task: JoinHandle<()>,
 }
 
-type Lanes<C> = Mutex<HashMap<CommitmentConfig, LaneHandle<C>>>;
+/// What a lane's `spawn` returns.
+type Spawned<C, S> = (mpsc::Sender<C>, watch::Receiver<S>, JoinHandle<()>);
+
+type Lanes<C, S> = Mutex<HashMap<CommitmentConfig, LaneHandle<C, S>>>;
 
 pub(crate) struct AccountSyncRuntime {
     config: ConfigMutex<AccountSyncConfig>,
     inner: Arc<SolanaRpcClient>,
-    lanes: Lanes<Command>,
-    gpa_lanes: Lanes<GpaCommand>,
+    lanes: Lanes<Command, AccountStats>,
+    gpa_lanes: Lanes<GpaCommand, GpaStats>,
     cancel: CancellationToken,
     closed: AtomicBool,
 }
@@ -185,11 +194,11 @@ impl AccountSyncRuntime {
         .await
     }
 
-    async fn get_or_spawn<C>(
+    async fn get_or_spawn<C, S>(
         &self,
-        lanes: &Lanes<C>,
+        lanes: &Lanes<C, S>,
         commitment: CommitmentConfig,
-        spawn: impl FnOnce(AccountSyncConfig, CancellationToken) -> (mpsc::Sender<C>, JoinHandle<()>),
+        spawn: impl FnOnce(AccountSyncConfig, CancellationToken) -> Spawned<C, S>,
     ) -> Result<mpsc::Sender<C>, AccountSyncError> {
         if tokio::runtime::Handle::try_current().is_err() {
             return Err(AccountSyncError::NoRuntime);
@@ -201,11 +210,12 @@ impl AccountSyncRuntime {
         if let Some(lane) = lanes.get(&commitment) {
             return Ok(lane.commands.clone());
         }
-        let (commands, task) = spawn(self.config(), self.cancel.child_token());
+        let (commands, stats, task) = spawn(self.config(), self.cancel.child_token());
         lanes.insert(
             commitment,
             LaneHandle {
                 commands: commands.clone(),
+                stats,
                 task,
             },
         );
@@ -261,6 +271,30 @@ impl AccountSyncRuntime {
         Ok(())
     }
 
+    /// Copies the latest stats each started lane published. Sends no command to a lane.
+    ///
+    /// # Returns
+    /// One entry per started lane and kind, ordered by commitment level.
+    ///
+    /// # Errors
+    /// [`AccountSyncError::Closed`] after [`Self::close`].
+    pub async fn cache_stats(&self) -> Result<CacheStats, AccountSyncError> {
+        let mut accounts = latest_stats(&self.lanes, |stats: &mut AccountStats, queued| {
+            stats.queued_commands = queued;
+        })
+        .await;
+        let mut gpa = latest_stats(&self.gpa_lanes, |stats: &mut GpaStats, queued| {
+            stats.queued_commands = queued;
+        })
+        .await;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(AccountSyncError::Closed);
+        }
+        accounts.sort_by_key(|stats| level(stats.commitment));
+        gpa.sort_by_key(|stats| level(stats.commitment));
+        Ok(CacheStats { accounts, gpa })
+    }
+
     pub async fn close(&self) -> Result<(), AccountSyncError> {
         if self.closed.swap(true, Ordering::AcqRel) {
             return Ok(());
@@ -286,6 +320,40 @@ impl AccountSyncRuntime {
         .await
         .map_err(|_| AccountSyncError::CloseTimeout)?
     }
+}
+
+/// Copies each lane's latest stats and sets its queue depth from the lane's command sender.
+///
+/// # Arguments
+/// * `lanes` - the started lanes of one kind. The lock is held only while copying.
+/// * `set_queued` - stores the number of commands waiting in a lane's channel.
+///
+/// # Returns
+/// One stats value per lane, in no fixed order.
+async fn latest_stats<C, S: Clone>(lanes: &Lanes<C, S>, set_queued: fn(&mut S, usize)) -> Vec<S> {
+    let lanes = lanes.lock().await;
+    lanes
+        .values()
+        .map(|lane| {
+            let mut stats = lane.stats.borrow().clone();
+            set_queued(
+                &mut stats,
+                lane.commands.max_capacity() - lane.commands.capacity(),
+            );
+            stats
+        })
+        .collect()
+}
+
+/// Ranks a commitment from processed (lowest) to finalized (highest).
+///
+/// # Arguments
+/// * `commitment` - the commitment to rank.
+///
+/// # Returns
+/// The position of the commitment level in that order.
+fn level(commitment: CommitmentConfig) -> u8 {
+    commitment.commitment as u8
 }
 
 impl Drop for AccountSyncRuntime {
@@ -399,6 +467,53 @@ mod tests {
         assert!(requests.try_recv().is_err());
         runtime.close().await.unwrap();
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn cache_stats_lists_started_lanes_by_commitment_until_close() {
+        let config = AccountSyncConfig {
+            endpoint: "http://127.0.0.1:1".into(),
+            gpa: Some(Default::default()),
+            ..Default::default()
+        };
+        let inner = Arc::new(SolanaRpcClient::new_mock("succeeds".into()));
+        let runtime = AccountSyncRuntime::new(config, inner);
+        assert_eq!(runtime.cache_stats().await.unwrap(), CacheStats::default());
+
+        let (finalized, processed) = (CommitmentConfig::finalized(), CommitmentConfig::processed());
+        let all = [processed, CommitmentConfig::confirmed(), finalized];
+        // Start in reverse order, so a missing sort fails in most runs.
+        for commitment in all.iter().rev() {
+            runtime.lane(*commitment).await.unwrap();
+        }
+        runtime.gpa_lane(finalized).await.unwrap();
+        let stats = runtime.cache_stats().await.unwrap();
+        let commitments: Vec<_> = stats.accounts.iter().map(|lane| lane.commitment).collect();
+        assert_eq!(commitments, all);
+        assert_eq!(stats.gpa.len(), 1);
+        assert_eq!(stats.gpa[0].commitment, finalized);
+
+        runtime.close().await.unwrap();
+        assert!(matches!(
+            runtime.cache_stats().await,
+            Err(AccountSyncError::Closed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn latest_stats_counts_commands_waiting_in_the_channel() {
+        let (commands, _receiver) = mpsc::channel(8);
+        commands.send(()).await.unwrap();
+        commands.send(()).await.unwrap();
+        let lane = LaneHandle {
+            commands,
+            stats: watch::channel(GpaStats::default()).1,
+            task: tokio::spawn(async {}),
+        };
+        let lanes: Lanes<(), GpaStats> =
+            Mutex::new(HashMap::from([(CommitmentConfig::confirmed(), lane)]));
+        let stats = latest_stats(&lanes, |stats, queued| stats.queued_commands = queued).await;
+        assert_eq!(stats[0].queued_commands, 2);
     }
 
     #[tokio::test]

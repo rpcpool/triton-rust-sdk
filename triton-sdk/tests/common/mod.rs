@@ -177,6 +177,15 @@ struct Counts {
 
 impl Sdk {
     pub fn new(env: &Env, ttl: Duration) -> Self {
+        Self::with_stats_interval(
+            env,
+            ttl,
+            AccountSyncConfig::default().cache_stats_interval_ms,
+        )
+    }
+
+    /// Builds the client with `cache_stats_interval_ms` set to `stats_interval_ms`.
+    pub fn with_stats_interval(env: &Env, ttl: Duration, stats_interval_ms: u64) -> Self {
         let counts = Arc::new(Counts::default());
         let sender = CountingSender {
             inner: SolanaRpcClient::new(env.rpc_url.clone()),
@@ -191,6 +200,7 @@ impl Sdk {
             .with_account_sync(AccountSyncConfig {
                 endpoint: env.account_sync_url.clone(),
                 gpa: Some(GpaConfig { ttl }),
+                cache_stats_interval_ms: stats_interval_ms,
                 ..Default::default()
             })
             .unwrap_or_else(|error| panic!("account-sync config should be valid: {error}"));

@@ -24,6 +24,9 @@ pub struct AccountSyncConfig {
     pub keepalive_while_idle: bool,
     /// Serves getProgramAccounts from a local cache when set. `None` sends it to RPC.
     pub gpa: Option<GpaConfig>,
+    /// How often, in milliseconds, each cache publishes the totals that `cache_stats` returns.
+    /// Default 1000. Zero is rejected.
+    pub cache_stats_interval_ms: u64,
 }
 
 /// getProgramAccounts cache settings.
@@ -60,6 +63,7 @@ impl Default for AccountSyncConfig {
             keepalive_timeout: Duration::from_secs(10),
             keepalive_while_idle: true,
             gpa: None,
+            cache_stats_interval_ms: 1000,
         }
     }
 }
@@ -80,6 +84,10 @@ impl AccountSyncConfig {
             ),
             ("keepalive_interval", self.keepalive_interval),
             ("keepalive_timeout", self.keepalive_timeout),
+            (
+                "cache_stats_interval_ms",
+                Duration::from_millis(self.cache_stats_interval_ms),
+            ),
         ] {
             if duration.is_zero() {
                 return Err(ConfigError::Zero(name));
@@ -147,6 +155,22 @@ mod tests {
         assert!(matches!(
             config.validate(),
             Err(ConfigError::Zero("max_decoded_message_size"))
+        ));
+    }
+
+    #[test]
+    fn cache_stats_interval_defaults_to_one_second_and_rejects_zero() {
+        let mut config = AccountSyncConfig {
+            endpoint: "http://example.com".into(),
+            ..Default::default()
+        };
+        assert_eq!(config.cache_stats_interval_ms, 1000);
+        config.cache_stats_interval_ms = 1;
+        assert!(config.validate().is_ok());
+        config.cache_stats_interval_ms = 0;
+        assert!(matches!(
+            config.validate(),
+            Err(ConfigError::Zero("cache_stats_interval_ms"))
         ));
     }
 

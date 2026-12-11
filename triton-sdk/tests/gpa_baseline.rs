@@ -14,13 +14,15 @@ use solana_client::{
     rpc_filter::{Memcmp, RpcFilterType},
     rpc_request::RpcError,
 };
-use triton_sdk::{CommitmentConfig, Pubkey};
+use triton_sdk::{AccountSyncError, CommitmentConfig, Pubkey};
 
 const JITO_POOL_AUTHORITY: &str = "6iQKfEyhr3bZMotVkW6beNZz5CPAkiwvgV2CTje9pVSS";
 // A Token-2022 mint with a ScaledUiAmountConfig multiplier above 1, and its multiplier authority.
 const SCALED_MINT: &str = "Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh";
 const SCALED_MINT_AUTHORITY: &str = "S7vYFFWH6BjJyEsdrPQpqpYTqLTrPRK6KW3VwsJuRaS";
 const TOKEN_2022: &str = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+const WSOL_MINT: &str = "So11111111111111111111111111111111111111112";
+const USDC_MINT: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 
 // Shapes run at once, on one client each, so the test takes about one shape's time.
 #[tokio::test]
@@ -153,6 +155,47 @@ async fn min_context_slot_above_the_stream_returns_the_rpc_error() {
         "the error comes from the cache, not RPC"
     );
     sdk.close().await;
+}
+
+#[tokio::test]
+async fn cache_stats_report_what_is_cached() {
+    let env = Env::load().await;
+    let shape = common::shape("02_");
+    let commitment = CommitmentConfig::confirmed();
+    assert_eq!(shape.config.account_config.commitment, Some(commitment));
+    let sdk = Sdk::with_stats_interval(&env, DEFAULT_TTL, 200);
+    let keys: Vec<Pubkey> = [WSOL_MINT, USDC_MINT]
+        .map(|key| key.parse().unwrap())
+        .into();
+    let read = sdk
+        .client
+        .get_multiple_accounts_with_commitment(&keys, commitment)
+        .await;
+    let found: Vec<bool> = env.ok(read).value.iter().map(Option::is_some).collect();
+    assert_eq!(found, [true, true], "both accounts exist");
+    let config = env.live_config(&shape.config).await.unwrap();
+    let answer = env.ok(sdk.gpa(&shape, &config).await);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let stats = sdk.client.cache_stats().await.unwrap();
+    let [accounts] = stats.accounts.as_slice() else {
+        panic!("want one account cache, got {:?}", stats.accounts);
+    };
+    assert_eq!(accounts.commitment, commitment);
+    assert!(
+        accounts.cached >= 2 && accounts.data_bytes > 0,
+        "{accounts:?}"
+    );
+    let [gpa] = stats.gpa.as_slice() else {
+        panic!("want one gPA cache, got {:?}", stats.gpa);
+    };
+    assert_eq!(gpa.commitment, commitment);
+    assert_eq!((gpa.queries, gpa.accounts), (1, answer.len()), "{gpa:?}");
+    assert!(gpa.data_bytes > 0, "{gpa:?}");
+    sdk.close().await;
+    assert!(matches!(
+        sdk.client.cache_stats().await,
+        Err(AccountSyncError::Closed)
+    ));
 }
 
 #[tokio::test]

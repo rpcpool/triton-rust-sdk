@@ -25,6 +25,7 @@ use crate::{
     account_sync::AccountSyncRuntime,
     config::AccountSyncConfig,
     error::{AccountSyncError, ConfigError},
+    stats::CacheStats,
 };
 
 const MAX_MULTIPLE_ACCOUNTS: usize = 100;
@@ -125,6 +126,22 @@ impl RpcClient<Configured> {
 
     pub async fn close(&self) -> Result<(), AccountSyncError> {
         self.mode.account_sync.close().await
+    }
+
+    /// Returns totals of what the account-sync caches hold, for export to a metrics system.
+    ///
+    /// Each cache publishes its totals every `cache_stats_interval_ms`, so a value can be up to
+    /// one interval old. The call sends nothing to the caches and does not start one.
+    ///
+    /// # Returns
+    /// One [`AccountStats`](crate::AccountStats) per started account cache and one
+    /// [`GpaStats`](crate::GpaStats) per started getProgramAccounts cache, each list ordered by
+    /// commitment level.
+    ///
+    /// # Errors
+    /// [`AccountSyncError::Closed`] after [`Self::close`].
+    pub async fn cache_stats(&self) -> Result<CacheStats, AccountSyncError> {
+        self.mode.account_sync.cache_stats().await
     }
 
     pub async fn get_account(&self, pubkey: &Pubkey) -> ClientResult<Account> {

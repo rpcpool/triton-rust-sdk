@@ -10,7 +10,7 @@ use solana_pubkey::Pubkey;
 use tokio::{
     sync::{mpsc, oneshot, watch},
     task::JoinHandle,
-    time::{Instant, interval},
+    time::{Duration, Instant, MissedTickBehavior, interval},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -18,7 +18,7 @@ use super::{
     cache::{Cache, CachedAccount},
     transport::{self, Desired, Event, StreamAccount},
 };
-use crate::config::AccountSyncConfig;
+use crate::{config::AccountSyncConfig, stats::AccountStats};
 
 pub(crate) enum Command {
     Read {
@@ -70,16 +70,31 @@ struct Lane {
     snapshots: HashSet<Pubkey>,
     waiters: Vec<Waiter>,
     desired: watch::Sender<Desired>,
+    stats: watch::Sender<AccountStats>,
     session: u64,
     cancel: CancellationToken,
 }
 
+/// Starts the account lane for one commitment and its stream transport.
+///
+/// # Arguments
+/// * `config` - the account-sync settings.
+/// * `commitment` - the commitment the lane serves.
+/// * `inner` - the RPC client for cache misses.
+/// * `cancel` - stops the lane and its transport.
+///
+/// # Returns
+/// The lane's command sender, the receiver of its [`AccountStats`], and the lane task.
 pub(super) fn spawn(
     config: AccountSyncConfig,
     commitment: CommitmentConfig,
     inner: Arc<SolanaRpcClient>,
     cancel: CancellationToken,
-) -> (mpsc::Sender<Command>, JoinHandle<()>) {
+) -> (
+    mpsc::Sender<Command>,
+    watch::Receiver<AccountStats>,
+    JoinHandle<()>,
+) {
     let (commands, receiver) = mpsc::channel(256);
     let (desired, desired_rx) = watch::channel(Desired::default());
     let lane = Lane::new(
@@ -90,6 +105,7 @@ pub(super) fn spawn(
         desired,
         cancel.clone(),
     );
+    let stats_rx = lane.stats.subscribe();
     let transport_cancel = cancel.child_token();
     let transport_commands = commands.clone();
     let transport_task = tokio::spawn(transport::run(
@@ -104,7 +120,7 @@ pub(super) fn spawn(
         transport_task.abort();
         let _ = transport_task.await;
     });
-    (commands, task)
+    (commands, stats_rx, task)
 }
 
 impl Lane {
@@ -128,24 +144,44 @@ impl Lane {
             snapshots: HashSet::new(),
             waiters: Vec::new(),
             desired,
+            stats: watch::Sender::new(AccountStats {
+                commitment,
+                ..Default::default()
+            }),
             session: 0,
             cancel,
         }
     }
 
+    // The stats interval's first tick fires at once, so the lane publishes when it starts.
     async fn run(mut self, mut receiver: mpsc::Receiver<Command>, cancel: CancellationToken) {
         self.refresh_desired();
         let mut refresh = interval(self.config.subscription_refresh);
+        let mut stats = interval(Duration::from_millis(self.config.cache_stats_interval_ms));
+        stats.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 _ = refresh.tick() => self.expire_dynamic(),
+                _ = stats.tick() => self.publish_stats(),
                 command = receiver.recv() => match command {
                     Some(command) => self.handle(command),
                     None => break,
                 },
             }
         }
+    }
+
+    // The runtime fills `queued_commands` from the sender it holds.
+    fn publish_stats(&self) {
+        self.stats.send_replace(AccountStats {
+            commitment: self.commitment,
+            pinned: self.pinned.len(),
+            dynamic: self.dynamic.len(),
+            cached: self.cache.live_len(),
+            data_bytes: self.cache.data_bytes(),
+            queued_commands: 0,
+        });
     }
 
     fn handle(&mut self, command: Command) {
@@ -383,6 +419,72 @@ mod tests {
             desired,
             CancellationToken::new(),
         )
+    }
+
+    #[tokio::test]
+    async fn spawn_publishes_stats_for_its_commitment() {
+        let cancel = CancellationToken::new();
+        let commitment = CommitmentConfig::confirmed();
+        let (_commands, stats, task) = spawn(
+            lane().config,
+            commitment,
+            Arc::new(SolanaRpcClient::new_mock("succeeds".into())),
+            cancel.clone(),
+        );
+        let expected = AccountStats {
+            commitment,
+            ..Default::default()
+        };
+        assert_eq!(*stats.borrow(), expected);
+        cancel.cancel();
+        task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stats_publish_live_totals_on_the_interval_only() {
+        let mut lane = lane();
+        lane.config.cache_stats_interval_ms = 250;
+        let (live, closed) = (Pubkey::new_unique(), Pubkey::new_unique());
+        lane.set_pinned(HashSet::from([live, closed]));
+        lane.set_session(1);
+        let mut stats = lane.stats.subscribe();
+        let (commands, receiver) = mpsc::channel(8);
+        let cancel = CancellationToken::new();
+        let begin = Instant::now();
+        let task = tokio::spawn(lane.run(receiver, cancel.clone()));
+        stats.changed().await.unwrap();
+        assert_eq!(stats.borrow_and_update().pinned, 2);
+        assert_eq!(
+            begin.elapsed(),
+            Duration::ZERO,
+            "the first publish is at start"
+        );
+        let account = Account {
+            lamports: 1,
+            data: vec![0; 5],
+            ..Default::default()
+        };
+        let accounts = vec![(live, Some(account)), (closed, None)];
+        commands
+            .send(Command::Rpc { accounts, slot: 3 })
+            .await
+            .unwrap();
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!stats.has_changed().unwrap());
+        stats.changed().await.unwrap();
+        assert_eq!(begin.elapsed(), Duration::from_millis(250));
+        let expected = AccountStats {
+            commitment: CommitmentConfig::finalized(),
+            pinned: 2,
+            cached: 1,
+            data_bytes: 5,
+            ..Default::default()
+        };
+        assert_eq!(*stats.borrow(), expected);
+        cancel.cancel();
+        task.await.unwrap();
     }
 
     #[test]
