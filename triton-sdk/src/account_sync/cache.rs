@@ -104,6 +104,15 @@ impl<A: Borrow<Account>> Cache<A> {
         });
     }
 
+    /// Removes tombstones (entries without an account) written before `slot`.
+    ///
+    /// # Arguments
+    /// * `slot` - tombstones with a lower slot are removed. Live entries are kept.
+    pub fn drop_tombstones_before(&mut self, slot: u64) {
+        self.entries
+            .retain(|_, entry| entry.account.is_some() || entry.slot >= slot);
+    }
+
     pub fn clear_entries(&mut self) {
         self.entries.clear();
         self.totals = Totals::default();
@@ -230,6 +239,37 @@ mod tests {
     #[test]
     fn totals_follow_every_change_for_shared_accounts() {
         check_totals(Arc::new);
+    }
+
+    #[test]
+    fn drop_tombstones_before_keeps_live_and_newer_tombstones() {
+        let mut cache = Cache::default();
+        let (old, new, live) = (
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+            Pubkey::new_unique(),
+        );
+        cache.write(old, entry(5, 0, true));
+        cache.write(new, entry(10, 0, true));
+        let account = Account {
+            data: vec![1, 2, 3],
+            ..Default::default()
+        };
+        cache.write(
+            live,
+            CachedAccount {
+                account: Some(account),
+                ..entry(1, 0, true)
+            },
+        );
+        cache.drop_tombstones_before(10);
+        assert!(cache.get(&old).is_none(), "old tombstone dropped");
+        assert!(cache.get(&new).is_some(), "tombstone at the cutoff kept");
+        assert!(
+            cache.get(&live).is_some(),
+            "live entry kept whatever its slot"
+        );
+        assert_eq!((cache.live_len(), cache.data_bytes()), (1, 3));
     }
 
     #[test]

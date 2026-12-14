@@ -34,6 +34,9 @@ use super::{
 use crate::{config::AccountSyncConfig, stats::GpaStats};
 
 pub(crate) type ProgramAccounts = Vec<(Pubkey, Arc<Account>)>;
+
+// About 60 s of slots behind the lane's newest slot; longer than an RPC call or a replay runs.
+const TOMBSTONE_KEEP_SLOTS: u64 = 150;
 /// Mint and Clock accounts by key. `None` marks an account that does not exist.
 pub(crate) type Extras = HashMap<Pubkey, Option<Account>>;
 
@@ -416,6 +419,11 @@ impl GpaLane {
         let now = Instant::now();
         let ttl = self.ttl();
         self.entries.retain(|_, entry| entry.last_read + ttl > now);
+        // Keep tombstones long enough to reject older loads and replays (RPC times out sooner).
+        let cutoff = self.max_slot.saturating_sub(TOMBSTONE_KEEP_SLOTS);
+        for entry in self.entries.values_mut() {
+            entry.accounts.drop_tombstones_before(cutoff);
+        }
         self.waiters.retain(|waiter| !waiter.is_closed());
         self.refresh_desired();
     }
@@ -1349,6 +1357,33 @@ mod tests {
         let mut want = vec![kept, added];
         want.sort();
         assert_eq!(keys, want);
+    }
+
+    #[tokio::test]
+    async fn expire_drops_tombstones_older_than_the_keep_window() {
+        let mut lane = lane();
+        let program = Pubkey::new_unique();
+        let key = gpa_key(program);
+        lane.set_session(1);
+        read(&mut lane, &key);
+        let (kept, left) = (Pubkey::new_unique(), Pubkey::new_unique());
+        let loaded = vec![
+            (kept, Arc::new(program_account(program, 7))),
+            (left, Arc::new(program_account(program, 7))),
+        ];
+        load(&mut lane, &key, loaded, 11);
+        lane.stream(update(left, program_account(program, 8), 12));
+        let tombstone = |lane: &GpaLane| lane.entries[&key].accounts.get(&left).is_some();
+        lane.max_slot = 12 + TOMBSTONE_KEEP_SLOTS;
+        lane.expire();
+        assert!(tombstone(&lane), "a tombstone inside the window is kept");
+        lane.max_slot += 1;
+        lane.expire();
+        assert!(!tombstone(&lane), "an older tombstone is dropped");
+        assert!(
+            lane.entries[&key].accounts.get(&kept).is_some(),
+            "live account kept"
+        );
     }
 
     fn extras(lane: &mut GpaLane, keys: &[Pubkey], seeds: Extras, slot: u64) -> Extras {
