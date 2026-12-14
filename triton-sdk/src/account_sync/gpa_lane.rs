@@ -1,7 +1,7 @@
 //! getProgramAccounts cache for one commitment, fed by its own account-sync stream.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::Arc,
     time::Duration,
 };
@@ -68,6 +68,11 @@ pub(crate) enum GpaCommand {
         session: u64,
         account: StreamAccount,
     },
+    /// An update from the replay stream that a first load in `session` started.
+    Replayed {
+        session: u64,
+        account: StreamAccount,
+    },
     Refused,
 }
 
@@ -121,6 +126,8 @@ struct GpaLane {
     // Stops re-loads still running when the lane closes.
     cancel: CancellationToken,
     stats: watch::Sender<GpaStats>,
+    // Built at the first replay; every replay of the lane shares its one connection.
+    replays: Option<transport::ReplayClient>,
 }
 
 /// Starts the gPA lane for one commitment and its stream transport.
@@ -201,6 +208,7 @@ impl GpaLane {
             commands,
             cancel,
             stats,
+            replays: None,
         }
     }
 
@@ -247,7 +255,12 @@ impl GpaLane {
             GpaCommand::Stream { session, account } if session != 0 && session == self.session => {
                 self.stream(account);
             }
-            GpaCommand::Stream { .. } => {}
+            GpaCommand::Replayed { session, account }
+                if session != 0 && session == self.session =>
+            {
+                self.apply(account);
+            }
+            GpaCommand::Stream { .. } | GpaCommand::Replayed { .. } => {}
             GpaCommand::Refused => self.refused(),
         }
     }
@@ -316,6 +329,7 @@ impl GpaLane {
     }
 
     // A first load from an older session is dropped: a reconnect cleared its entry.
+    // A replay from the load's slot brings the changes the owner filter was too late for.
     fn loaded(&mut self, session: u64, key: GpaKey, accounts: ProgramAccounts, slot: u64) {
         let Some(entry) = self.entries.get_mut(&key) else {
             return;
@@ -324,8 +338,34 @@ impl GpaLane {
             return;
         }
         merge_load(entry, accounts, slot);
+        let keys = entry.live_keys().copied().collect();
         self.max_slot = self.max_slot.max(slot);
         self.refresh_desired();
+        self.spawn_replay(key, keys, slot);
+    }
+
+    // A bad endpoint starts no replay.
+    fn spawn_replay(&mut self, key: GpaKey, keys: HashSet<Pubkey>, from_slot: u64) {
+        if self.replays.is_none() {
+            self.replays = transport::ReplayClient::new(&self.config).ok();
+        }
+        let Some(client) = self.replays.clone() else {
+            return;
+        };
+        let wanted = Desired {
+            keys,
+            owners: BTreeSet::from([key]),
+        };
+        let session = self.session;
+        tokio::spawn(transport::replay(
+            client,
+            self.commitment,
+            wanted,
+            from_slot,
+            move |account| GpaCommand::Replayed { session, account },
+            self.commands.clone(),
+            self.cancel.clone(),
+        ));
     }
 
     // When RPC was behind, the next stream update retries; other failures wait for an owner filter
@@ -399,12 +439,16 @@ impl GpaLane {
         self.stats.send_replace(self.stats());
     }
 
-    // Upserts matching accounts and marks a tracked account that no longer matches.
     fn stream(&mut self, update: StreamAccount) {
-        self.max_slot = self.max_slot.max(complete_slot(&update));
-        self.stream_extra(&update);
         self.retry_seeds(complete_slot(&update));
         self.start_seeds(&update);
+        self.apply(update);
+    }
+
+    // Upserts matching accounts and marks a tracked account that no longer matches.
+    fn apply(&mut self, update: StreamAccount) {
+        self.max_slot = self.max_slot.max(complete_slot(&update));
+        self.stream_extra(&update);
         let shared = Arc::new(update.account);
         for (key, entry) in &mut self.entries {
             let account = key.matches(&shared).then(|| shared.clone());
@@ -685,17 +729,17 @@ mod tests {
     use spl_token_2022_interface::extension::ExtensionType;
 
     use super::*;
-    use crate::account_sync::gpa::tests as gpa_tests;
+    use crate::account_sync::{gpa::tests as gpa_tests, transport::tests as transport_tests};
 
     // Every seed load fails, and its result is dropped.
     fn lane() -> GpaLane {
         lane_with(SolanaRpcClient::new_mock("fails".into())).0
     }
 
-    // Returns the lane and the receiver of its seed results.
+    // Returns the lane and the receiver of its seed results. Replays find no server.
     fn lane_with(rpc: SolanaRpcClient) -> (GpaLane, mpsc::Receiver<GpaCommand>) {
         let config = AccountSyncConfig {
-            endpoint: "http://localhost:10000".into(),
+            endpoint: "http://127.0.0.1:1".into(),
             pinned_accounts: HashSet::from([Pubkey::new_unique()]),
             ..Default::default()
         };
@@ -1534,5 +1578,111 @@ mod tests {
             read(&mut lane, &key),
             GpaReply::Load { session: 1 }
         ));
+    }
+
+    fn replayed(session: u64, account: StreamAccount) -> GpaCommand {
+        GpaCommand::Replayed { session, account }
+    }
+
+    #[tokio::test]
+    async fn first_load_starts_one_replay_and_a_reload_starts_none() {
+        let mut server = transport_tests::ReplayServer::start(Ok(Vec::new())).await;
+        let mut lane = lane();
+        lane.config.endpoint = server.endpoint.clone();
+        let program = Pubkey::new_unique();
+        let key = gpa_key(program);
+        let cached = Pubkey::new_unique();
+        let loaded = vec![(cached, Arc::new(program_account(program, 7)))];
+        lane.set_session(1);
+        read(&mut lane, &key);
+        load(&mut lane, &key, loaded.clone(), 10);
+        let request = tokio::time::timeout(Duration::from_secs(5), server.received.recv())
+            .await
+            .expect("a replay request")
+            .unwrap()
+            .unwrap();
+        assert_eq!(request.from_slot, Some(10));
+        assert_eq!(request.accounts["accounts"].account, [cached.to_string()]);
+        assert_eq!(request.accounts["gpa_0"].owner, [program.to_string()]);
+        verify(&mut lane, &key, loaded, 12);
+        let next = tokio::time::timeout(Duration::from_millis(300), server.received.recv()).await;
+        assert!(next.is_err(), "a re-load starts no replay");
+        lane.cancel.cancel();
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn replays_of_one_lane_share_one_connection() {
+        let mut server = transport_tests::ReplayServer::start(Ok(Vec::new())).await;
+        let mut lane = lane();
+        lane.config.endpoint = server.endpoint.clone();
+        lane.set_session(1);
+        for slot in [10, 11] {
+            let key = gpa_key(Pubkey::new_unique());
+            read(&mut lane, &key);
+            load(&mut lane, &key, Vec::new(), slot);
+            let request = tokio::time::timeout(Duration::from_secs(5), server.received.recv())
+                .await
+                .expect("a replay request")
+                .unwrap()
+                .unwrap();
+            assert_eq!(request.from_slot, Some(slot));
+        }
+        assert_eq!(server.accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+        lane.cancel.cancel();
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn replayed_update_is_cached_but_starts_no_reload() {
+        let mut lane = lane();
+        let program = Pubkey::new_unique();
+        let (key, retry) = (gpa_key(program), gpa_key(Pubkey::new_unique()));
+        lane.set_session(1);
+        read(&mut lane, &key);
+        read(&mut lane, &retry);
+        load(&mut lane, &key, Vec::new(), 10);
+        lane.entries.get_mut(&retry).unwrap().state = GpaState::Retry { min_slot: 5 };
+        let added = Pubkey::new_unique();
+        lane.handle(replayed(1, update(added, program_account(program, 7), 12)));
+        assert_eq!(state(&lane, &key), GpaState::Waiting, "no re-load");
+        assert_eq!(
+            state(&lane, &retry),
+            GpaState::Retry { min_slot: 5 },
+            "no retry"
+        );
+        let GpaReply::Hit { accounts, slot } = read(&mut lane, &key) else {
+            panic!("want a cache hit");
+        };
+        assert_eq!((keys(&accounts), slot), (HashSet::from([added]), 12));
+    }
+
+    #[tokio::test]
+    async fn replayed_update_from_an_old_session_is_dropped() {
+        let mut lane = lane();
+        let program = Pubkey::new_unique();
+        let key = gpa_key(program);
+        lane.set_session(1);
+        lane.set_session(2);
+        read(&mut lane, &key);
+        load(&mut lane, &key, Vec::new(), 10);
+        let stale = Pubkey::new_unique();
+        lane.handle(replayed(1, update(stale, program_account(program, 7), 12)));
+        assert!(lane.entries[&key].accounts.get(&stale).is_none());
+    }
+
+    #[tokio::test]
+    async fn old_replayed_update_does_not_overwrite_a_newer_stream_value() {
+        let changed = Pubkey::new_unique();
+        let (mut lane, key) = loaded_lane(changed);
+        let program = key.program;
+        lane.stream(update(changed, program_account(program, 7), 12));
+        let mut old = update(changed, program_account(program, 7), 11);
+        old.account.lamports = 5;
+        lane.handle(replayed(1, old));
+        let GpaReply::Hit { accounts, .. } = read(&mut lane, &key) else {
+            panic!("want a cache hit");
+        };
+        assert_eq!(accounts[0].1.lamports, 1, "slot 12 stays");
     }
 }

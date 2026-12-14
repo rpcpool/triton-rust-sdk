@@ -1,4 +1,7 @@
-use std::collections::{BTreeSet, HashSet};
+use std::{
+    collections::{BTreeSet, HashSet},
+    time::Duration,
+};
 
 use solana_account::Account;
 use solana_commitment_config::{CommitmentConfig, CommitmentLevel};
@@ -8,7 +11,10 @@ use tokio::{
     time::{Instant, MissedTickBehavior, interval_at, sleep},
 };
 use tokio_util::sync::CancellationToken;
-use tonic::transport::Channel;
+use tonic::{
+    metadata::{Ascii, MetadataValue},
+    transport::Channel,
+};
 use yellowstone_account_sync_proto::{
     account_sync::yellowstone_account_sync_grpc_service_client::YellowstoneAccountSyncGrpcServiceClient,
     geyser::{
@@ -22,6 +28,9 @@ use super::{
     gpa::{GpaFilter, GpaKey},
 };
 use crate::{config::AccountSyncConfig, error::AccountSyncError};
+
+/// How long a replay stream stays open after a first load.
+const REPLAY_WINDOW: Duration = Duration::from_secs(3);
 
 pub(crate) struct StreamAccount {
     pub key: Pubkey,
@@ -103,6 +112,56 @@ pub(super) async fn run<C: From<Event>>(
     }
 }
 
+/// Streams the account updates of one query from `from_slot` on, for [`REPLAY_WINDOW`].
+///
+/// The stream sends one request, with `from_slot`, and nothing more. It ignores every error,
+/// so it never ends the lane's main session or turns caching off.
+///
+/// # Arguments
+/// * `client` - the lane's [`ReplayClient`], whose one connection carries every replay.
+/// * `commitment` - the lane's commitment.
+/// * `wanted` - the query's owner filter and the keys its load returned.
+/// * `from_slot` - the slot the server replays from.
+/// * `wrap` - turns each account update into a lane command.
+/// * `commands` - the lane's command sender.
+/// * `cancel` - stops the replay.
+pub(super) async fn replay<C>(
+    client: ReplayClient,
+    commitment: CommitmentConfig,
+    wanted: Desired,
+    from_slot: u64,
+    wrap: impl Fn(StreamAccount) -> C,
+    commands: mpsc::Sender<C>,
+    cancel: CancellationToken,
+) {
+    let mut request = make_request(&wanted, commitment);
+    request.from_slot = Some(from_slot);
+    let window = tokio::time::timeout(
+        REPLAY_WINDOW,
+        forward_replay(client, request, &wrap, &commands),
+    );
+    tokio::select! {
+        _ = cancel.cancelled() => {}
+        _ = window => {}
+    }
+}
+
+// The request sender stays open until the replay ends, so the server keeps the stream.
+async fn forward_replay<C>(
+    client: ReplayClient,
+    request: geyser::SubscribeRequest,
+    wrap: &impl Fn(StreamAccount) -> C,
+    commands: &mpsc::Sender<C>,
+) -> Result<(), AccountSyncError> {
+    let (_requests, mut stream) = subscribe(client.client, client.token, request).await?;
+    while let Some(update) = stream.message().await? {
+        if let Some(account) = decode_account(update) {
+            send(commands, wrap(account)).await?;
+        }
+    }
+    Ok(())
+}
+
 async fn stream_once<C: From<Event>>(
     config: &AccountSyncConfig,
     commitment: CommitmentConfig,
@@ -111,8 +170,56 @@ async fn stream_once<C: From<Event>>(
     commands: &mpsc::Sender<C>,
     cancel: &CancellationToken,
 ) -> Result<(), AccountSyncError> {
-    let parsed = GrpcEndpoint::parse(&config.endpoint)?;
-    let endpoint = parsed
+    let request = make_request(&desired.borrow_and_update(), commitment);
+    let (requests, stream) = tokio::select! {
+        _ = cancel.cancelled() => return Ok(()),
+        result = open(config, request) => result?,
+    };
+    commands
+        .send(Event::Session(session).into())
+        .await
+        .map_err(|_| AccountSyncError::ChannelClosed)?;
+    tokio::select! {
+        _ = cancel.cancelled() => Ok(()),
+        result = drive_stream(config, commitment, session, desired, commands, &requests, stream) => result,
+    }
+}
+
+type Client = YellowstoneAccountSyncGrpcServiceClient<Channel>;
+type Token = Option<MetadataValue<Ascii>>;
+type Opened = (
+    mpsc::Sender<geyser::SubscribeRequest>,
+    tonic::Streaming<geyser::SubscribeUpdate>,
+);
+
+/// One lane's client for replays. Its channel connects on first use, and every clone shares it.
+#[derive(Clone)]
+pub(crate) struct ReplayClient {
+    client: Client,
+    token: Token,
+}
+
+impl ReplayClient {
+    /// Builds the client without connecting.
+    ///
+    /// # Arguments
+    /// * `config` - the account-sync settings.
+    ///
+    /// # Errors
+    /// A bad endpoint.
+    pub(super) fn new(config: &AccountSyncConfig) -> Result<Self, AccountSyncError> {
+        let parsed = configured_endpoint(config)?;
+        Ok(Self {
+            client: make_client(parsed.endpoint.connect_lazy(), config),
+            token: parsed.token,
+        })
+    }
+}
+
+// Parses the endpoint and applies the connection settings.
+fn configured_endpoint(config: &AccountSyncConfig) -> Result<GrpcEndpoint, AccountSyncError> {
+    let mut parsed = GrpcEndpoint::parse(&config.endpoint)?;
+    parsed.endpoint = parsed
         .endpoint
         .connect_timeout(config.connect_timeout)
         .initial_connection_window_size(config.http2_window_size)
@@ -120,37 +227,61 @@ async fn stream_once<C: From<Event>>(
         .http2_keep_alive_interval(config.keepalive_interval)
         .keep_alive_timeout(config.keepalive_timeout)
         .keep_alive_while_idle(config.keepalive_while_idle);
-    let channel: Channel = tokio::select! {
-        _ = cancel.cancelled() => return Ok(()),
-        result = endpoint.connect() => result?,
-    };
-    let mut client = YellowstoneAccountSyncGrpcServiceClient::new(channel)
+    Ok(parsed)
+}
+
+fn make_client(channel: Channel, config: &AccountSyncConfig) -> Client {
+    YellowstoneAccountSyncGrpcServiceClient::new(channel)
         .max_decoding_message_size(config.max_decoded_message_size)
         .accept_compressed(tonic::codec::CompressionEncoding::Gzip)
-        .accept_compressed(tonic::codec::CompressionEncoding::Zstd);
+        .accept_compressed(tonic::codec::CompressionEncoding::Zstd)
+}
+
+/// Connects and opens a subscribe stream whose first request is `first`.
+///
+/// # Arguments
+/// * `config` - the account-sync settings.
+/// * `first` - the first request of the stream.
+///
+/// # Returns
+/// The sender of later requests, and the stream of updates.
+///
+/// # Errors
+/// A bad endpoint, a failed connection, or the server's refusal of the stream.
+async fn open(
+    config: &AccountSyncConfig,
+    first: geyser::SubscribeRequest,
+) -> Result<Opened, AccountSyncError> {
+    let parsed = configured_endpoint(config)?;
+    let channel = parsed.endpoint.connect().await?;
+    subscribe(make_client(channel, config), parsed.token, first).await
+}
+
+/// Opens a subscribe stream on `client` whose first request is `first`.
+///
+/// # Arguments
+/// * `client` - the client whose channel carries the stream.
+/// * `token` - the `x-token` to send, if any.
+/// * `first` - the first request of the stream.
+///
+/// # Returns
+/// The sender of later requests, and the stream of updates.
+///
+/// # Errors
+/// A failed connection, or the server's refusal of the stream.
+async fn subscribe(
+    mut client: Client,
+    token: Token,
+    first: geyser::SubscribeRequest,
+) -> Result<Opened, AccountSyncError> {
     let (requests, request_rx) = mpsc::channel(8);
-    let request = make_request(&desired.borrow_and_update(), commitment);
-    requests
-        .send(request)
-        .await
-        .map_err(|_| AccountSyncError::ChannelClosed)?;
+    send(&requests, first).await?;
     let mut request = tonic::Request::new(tokio_stream::wrappers::ReceiverStream::new(request_rx));
-    if let Some(token) = parsed.token {
+    if let Some(token) = token {
         request.metadata_mut().insert("x-token", token);
     }
-    let response = tokio::select! {
-        _ = cancel.cancelled() => return Ok(()),
-        result = client.subscribe(request) => result?,
-    };
-    commands
-        .send(Event::Session(session).into())
-        .await
-        .map_err(|_| AccountSyncError::ChannelClosed)?;
-    let stream = response.into_inner();
-    tokio::select! {
-        _ = cancel.cancelled() => Ok(()),
-        result = drive_stream(config, commitment, session, desired, commands, &requests, stream) => result,
-    }
+    let response = client.subscribe(request).await?;
+    Ok((requests, response.into_inner()))
 }
 
 async fn drive_stream<C: From<Event>>(
@@ -204,12 +335,9 @@ async fn send_desired(
     Ok(true)
 }
 
-async fn send(
-    requests: &mpsc::Sender<geyser::SubscribeRequest>,
-    request: geyser::SubscribeRequest,
-) -> Result<(), AccountSyncError> {
-    requests
-        .send(request)
+async fn send<T>(sender: &mpsc::Sender<T>, value: T) -> Result<(), AccountSyncError> {
+    sender
+        .send(value)
         .await
         .map_err(|_| AccountSyncError::ChannelClosed)
 }
@@ -294,7 +422,7 @@ fn decode_account(update: geyser::SubscribeUpdate) -> Option<StreamAccount> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{
         sync::{
             Arc,
@@ -376,6 +504,7 @@ mod tests {
                     token
                 );
                 assert_eq!(request.accounts["accounts"].account, [key.to_string()]);
+                assert_eq!(request.from_slot, None, "the main stream never replays");
                 assert_eq!(
                     request.commitment,
                     Some(geyser::CommitmentLevel::Confirmed as i32)
@@ -527,8 +656,10 @@ mod tests {
             open.desired.send_replace(only(HashSet::from([key, other])));
             let (call, next) = open.next().await;
             assert_eq!(call, 1);
+            let next = next.unwrap();
+            assert_eq!(next.from_slot, None, "a list change never replays");
             assert_eq!(
-                accounts(&next.unwrap()),
+                accounts(&next),
                 HashSet::from([key.to_string(), other.to_string()])
             );
             assert_eq!(open.calls.load(Ordering::SeqCst), 1);
@@ -581,6 +712,192 @@ mod tests {
         .await;
         open.stop().await;
         outcome.expect("ping timed out");
+    }
+
+    // Records each request, `None` at the end of a request stream, and answers with `reply`.
+    struct ReplayService {
+        received: mpsc::UnboundedSender<Option<geyser::SubscribeRequest>>,
+        reply: Result<Vec<geyser::SubscribeUpdate>, tonic::Status>,
+    }
+
+    type Updates = std::pin::Pin<
+        Box<dyn tokio_stream::Stream<Item = Result<geyser::SubscribeUpdate, tonic::Status>> + Send>,
+    >;
+
+    #[tonic::async_trait]
+    impl YellowstoneAccountSyncGrpcService for ReplayService {
+        type SubscribeStream = Updates;
+
+        async fn subscribe(
+            &self,
+            request: tonic::Request<tonic::Streaming<geyser::SubscribeRequest>>,
+        ) -> Result<tonic::Response<Self::SubscribeStream>, tonic::Status> {
+            let mut inbound = request.into_inner();
+            let received = self.received.clone();
+            tokio::spawn(async move {
+                while let Ok(Some(message)) = inbound.message().await {
+                    let _ = received.send(Some(message));
+                }
+                let _ = received.send(None);
+            });
+            let updates = self.reply.clone()?.into_iter().map(Ok);
+            let stream = tokio_stream::StreamExt::chain(
+                tokio_stream::iter(updates),
+                tokio_stream::pending(),
+            );
+            Ok(tonic::Response::new(Box::pin(stream)))
+        }
+    }
+
+    /// A fake account-sync server that records requests and answers each stream with `reply`.
+    pub(crate) struct ReplayServer {
+        pub endpoint: String,
+        pub received: mpsc::UnboundedReceiver<Option<geyser::SubscribeRequest>>,
+        /// The number of TCP connections the server accepted.
+        pub accepted: Arc<AtomicUsize>,
+        cancel: CancellationToken,
+        server: tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
+    }
+
+    impl ReplayServer {
+        pub(crate) async fn start(
+            reply: Result<Vec<geyser::SubscribeUpdate>, tonic::Status>,
+        ) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = listener.local_addr().unwrap().to_string();
+            let (received_tx, received) = mpsc::unbounded_channel();
+            let cancel = CancellationToken::new();
+            let service = ReplayService {
+                received: received_tx,
+                reply,
+            };
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let counter = accepted.clone();
+            let incoming =
+                tokio_stream::StreamExt::map(TcpListenerStream::new(listener), move |io| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    io
+                });
+            let server = tokio::spawn(
+                tonic::transport::Server::builder()
+                    .add_service(YellowstoneAccountSyncGrpcServiceServer::new(service))
+                    .serve_with_incoming_shutdown(incoming, cancel.clone().cancelled_owned()),
+            );
+            Self {
+                endpoint,
+                received,
+                accepted,
+                cancel,
+                server,
+            }
+        }
+
+        pub(crate) async fn stop(self) {
+            self.cancel.cancel();
+            let _ = self.server.await;
+        }
+    }
+
+    fn account_update(key: Pubkey, slot: u64) -> geyser::SubscribeUpdate {
+        geyser::SubscribeUpdate {
+            update_oneof: Some(UpdateOneof::Account(geyser::SubscribeUpdateAccount {
+                account: Some(geyser::SubscribeUpdateAccountInfo {
+                    pubkey: key.to_bytes().to_vec(),
+                    owner: key.to_bytes().to_vec(),
+                    ..Default::default()
+                }),
+                slot,
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+
+    fn replay_target(endpoint: &str) -> (ReplayClient, Desired) {
+        let config = AccountSyncConfig {
+            endpoint: endpoint.into(),
+            ..Default::default()
+        };
+        let owner = GpaKey::new(Pubkey::new_from_array([5; 32]), &[]).unwrap();
+        let wanted = Desired {
+            keys: HashSet::from([Pubkey::new_from_array([1; 32])]),
+            owners: BTreeSet::from([owner]),
+        };
+        (ReplayClient::new(&config).unwrap(), wanted)
+    }
+
+    #[tokio::test]
+    async fn replay_sends_one_request_from_the_slot_and_ends_after_its_window() {
+        let key = Pubkey::new_from_array([3; 32]);
+        let mut server = ReplayServer::start(Ok(vec![account_update(key, 41)])).await;
+        let (client, wanted) = replay_target(&server.endpoint);
+        let (commands, mut forwarded) = mpsc::channel(8);
+        let cancel = CancellationToken::new();
+        let started = Instant::now();
+        let outcome = tokio::time::timeout(REPLAY_WINDOW + Duration::from_secs(5), async {
+            let identity = |account| account;
+            replay(
+                client,
+                CommitmentConfig::confirmed(),
+                wanted,
+                40,
+                identity,
+                commands,
+                cancel,
+            )
+            .await;
+            let account: StreamAccount = forwarded.recv().await.unwrap();
+            assert_eq!((account.key, account.slot), (key, 41));
+            let request = server.received.recv().await.unwrap().unwrap();
+            assert_eq!(request.from_slot, Some(40));
+            assert_eq!(
+                request.accounts["accounts"].account,
+                [Pubkey::new_from_array([1; 32]).to_string()]
+            );
+            let owner = Pubkey::new_from_array([5; 32]).to_string();
+            assert_eq!(request.accounts["gpa_0"].owner, [owner]);
+            assert_eq!(
+                request.commitment,
+                Some(geyser::CommitmentLevel::Confirmed as i32)
+            );
+            assert!(
+                server.received.recv().await.unwrap().is_none(),
+                "one request only"
+            );
+        })
+        .await;
+        server.stop().await;
+        outcome.expect("replay did not end after its window");
+        assert!(started.elapsed() >= REPLAY_WINDOW);
+    }
+
+    #[tokio::test]
+    async fn replay_error_sends_no_command() {
+        let server = ReplayServer::start(Err(tonic::Status::invalid_argument("no"))).await;
+        let (client, wanted) = replay_target(&server.endpoint);
+        let (commands, mut forwarded) = mpsc::channel(8);
+        let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+            replay(
+                client,
+                CommitmentConfig::confirmed(),
+                wanted,
+                40,
+                |account| Event::Stream {
+                    session: 1,
+                    account,
+                },
+                commands,
+                CancellationToken::new(),
+            )
+            .await;
+            assert!(
+                forwarded.recv().await.is_none(),
+                "no Refused and no Session"
+            );
+        })
+        .await;
+        server.stop().await;
+        outcome.expect("replay did not end on the refusal");
     }
 
     #[test]
