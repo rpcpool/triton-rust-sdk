@@ -1,0 +1,24 @@
+[package]
+name = "gpa-load"
+version = "0.1.0"
+edition = "2024"
+description = "Sends weighted getProgramAccounts load through the SDK cache and exports Prometheus metrics."
+publish = false
+license-file.workspace = true
+documentation.workspace = true
+homepage.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "gpa-load"
+path = "src/main.rs"
+
+[dependencies]
+metrics = "0.25"
+metrics-exporter-prometheus = { version = "0.19", default-features = false, features = ["http-listener"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+solana-pubkey = { workspace = true }
+solana-rpc-client-api = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "signal"] }
+triton-sdk = { path = "../triton-sdk" }

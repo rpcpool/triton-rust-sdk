@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+  "gpa-load",
   "triton-sdk",
   "yellowstone-account-sync-proto"
 ]
