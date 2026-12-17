@@ -1,6 +1,9 @@
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use solana_account::Account;
@@ -73,6 +76,8 @@ struct Lane {
     stats: watch::Sender<AccountStats>,
     session: u64,
     cancel: CancellationToken,
+    // The transport adds one per stream attempt that ended with an error.
+    stream_errors: Arc<AtomicU64>,
 }
 
 /// Starts the account lane for one commitment and its stream transport.
@@ -113,13 +118,13 @@ pub(super) fn spawn(
         commitment,
         desired_rx,
         transport_commands,
+        lane.stream_errors.clone(),
         transport_cancel,
     ));
-    let task = tokio::spawn(async move {
-        lane.run(receiver, cancel).await;
-        transport_task.abort();
-        let _ = transport_task.await;
-    });
+    let task = tokio::spawn(transport::supervise(
+        lane.run(receiver, cancel),
+        transport_task,
+    ));
     (commands, stats_rx, task)
 }
 
@@ -150,6 +155,7 @@ impl Lane {
             }),
             session: 0,
             cancel,
+            stream_errors: Arc::default(),
         }
     }
 
@@ -181,6 +187,7 @@ impl Lane {
             cached: self.cache.live_len(),
             data_bytes: self.cache.data_bytes(),
             queued_commands: 0,
+            stream_errors: self.stream_errors.load(Ordering::Relaxed),
         });
     }
 

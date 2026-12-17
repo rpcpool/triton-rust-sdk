@@ -29,6 +29,8 @@ pub struct AccountStats {
     pub data_bytes: u64,
     /// Commands waiting in the cache's queue.
     pub queued_commands: usize,
+    /// Stream attempts that ended with an error, a failed connect included, since the start.
+    pub stream_errors: u64,
 }
 
 /// Totals of the getProgramAccounts cache for one commitment.
@@ -47,4 +49,6 @@ pub struct GpaStats {
     pub data_bytes: u64,
     /// Commands waiting in the cache's queue.
     pub queued_commands: usize,
+    /// Stream attempts that ended with an error, a failed connect included, since the start.
+    pub stream_errors: u64,
 }

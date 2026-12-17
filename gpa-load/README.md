@@ -106,11 +106,13 @@ Request `i` runs every `sum_of_weights / (RATE * weight_i)` seconds. In the exam
 | `gpa_load_sdk_gpa_account_count` | gauge | `commitment` | Accounts over all cached queries. |
 | `gpa_load_sdk_gpa_data_size_bytes` | gauge | `commitment` | Account data over all cached queries. |
 | `gpa_load_sdk_gpa_queue_count` | gauge | `commitment` | Commands waiting in the gPA cache queue. |
+| `gpa_load_sdk_gpa_stream_errors_total` | counter | `commitment` | gPA stream attempts that ended with an error, failed connects included. |
 | `gpa_load_sdk_account_cached_count` | gauge | `commitment` | Accounts in the account cache. |
 | `gpa_load_sdk_account_data_size_bytes` | gauge | `commitment` | Account data in the account cache. |
+| `gpa_load_sdk_account_stream_errors_total` | counter | `commitment` | Account stream attempts that ended with an error. |
 | `process_resident_memory_bytes` | gauge | | Resident memory, from `VmRSS` in `/proc/self/status`. Linux only. |
 
-The SDK cache and memory gauges update every 5 seconds. The two `gpa_load_sdk_account_*` gauges fill only for `jsonParsed` requests to the token program, because only those need mint data.
+The SDK cache and memory metrics update every 5 seconds. The `gpa_load_sdk_account_*` metrics fill only for `jsonParsed` requests to the token program, because only those need mint data.
 
 ## Reading the cache hit rate
 

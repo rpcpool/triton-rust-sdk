@@ -18,6 +18,9 @@ pub struct AccountSyncConfig {
     pub dynamic_subscription_lifetime: Duration,
     pub http2_window_size: u32,
     pub max_decoded_message_size: usize,
+    /// Largest raw protobuf size of a subscribe request, as the server's limit (default 4 MiB). Each
+    /// request holds every subscribed key and owner; a larger one panics the lane. Zero is rejected.
+    pub max_subscribe_request_bytes: usize,
     /// HTTP/2 keepalive and app ping interval. Above 25s, HAProxy can close quiet streams.
     pub keepalive_interval: Duration,
     pub keepalive_timeout: Duration,
@@ -59,6 +62,7 @@ impl Default for AccountSyncConfig {
             dynamic_subscription_lifetime: Duration::from_secs(60),
             http2_window_size: 16 * 1024 * 1024,
             max_decoded_message_size: 16 * 1024 * 1024,
+            max_subscribe_request_bytes: 4 * 1024 * 1024,
             keepalive_interval: Duration::from_secs(10),
             keepalive_timeout: Duration::from_secs(10),
             keepalive_while_idle: true,
@@ -98,6 +102,9 @@ impl AccountSyncConfig {
         }
         if self.http2_window_size == 0 {
             return Err(ConfigError::Zero("http2_window_size"));
+        }
+        if self.max_subscribe_request_bytes == 0 {
+            return Err(ConfigError::Zero("max_subscribe_request_bytes"));
         }
         if self.max_decoded_message_size == 0 {
             return Err(ConfigError::Zero("max_decoded_message_size"));
@@ -155,6 +162,20 @@ mod tests {
         assert!(matches!(
             config.validate(),
             Err(ConfigError::Zero("max_decoded_message_size"))
+        ));
+    }
+
+    #[test]
+    fn subscribe_request_limit_defaults_to_the_server_limit_and_rejects_zero() {
+        let mut config = AccountSyncConfig {
+            endpoint: "http://example.com".into(),
+            ..Default::default()
+        };
+        assert_eq!(config.max_subscribe_request_bytes, 4_194_304);
+        config.max_subscribe_request_bytes = 0;
+        assert!(matches!(
+            config.validate(),
+            Err(ConfigError::Zero("max_subscribe_request_bytes"))
         ));
     }
 

@@ -415,15 +415,19 @@ fn record_cache(stats: &CacheStats) {
             .set(gpa.accounts as f64);
         gauge!("gpa_load_sdk_gpa_data_size_bytes", "commitment" => commitment.clone())
             .set(gpa.data_bytes as f64);
-        gauge!("gpa_load_sdk_gpa_queue_count", "commitment" => commitment)
+        gauge!("gpa_load_sdk_gpa_queue_count", "commitment" => commitment.clone())
             .set(gpa.queued_commands as f64);
+        counter!("gpa_load_sdk_gpa_stream_errors_total", "commitment" => commitment)
+            .absolute(gpa.stream_errors);
     }
     for account in &stats.accounts {
         let commitment = account.commitment.commitment.to_string();
         gauge!("gpa_load_sdk_account_cached_count", "commitment" => commitment.clone())
             .set(account.cached as f64);
-        gauge!("gpa_load_sdk_account_data_size_bytes", "commitment" => commitment)
+        gauge!("gpa_load_sdk_account_data_size_bytes", "commitment" => commitment.clone())
             .set(account.data_bytes as f64);
+        counter!("gpa_load_sdk_account_stream_errors_total", "commitment" => commitment)
+            .absolute(account.stream_errors);
     }
 }
 
@@ -649,6 +653,7 @@ mod tests {
                 commitment: CommitmentConfig::processed(),
                 cached: 3,
                 data_bytes: 300,
+                stream_errors: 4,
                 ..Default::default()
             }],
             gpa: vec![GpaStats {
@@ -657,6 +662,7 @@ mod tests {
                 accounts: 5,
                 data_bytes: 500,
                 queued_commands: 1,
+                stream_errors: 7,
             }],
         };
         let text = render(|| record_cache(&stats));
@@ -667,6 +673,8 @@ mod tests {
             r#"gpa_load_sdk_gpa_queue_count{commitment="confirmed"} 1"#,
             r#"gpa_load_sdk_account_cached_count{commitment="processed"} 3"#,
             r#"gpa_load_sdk_account_data_size_bytes{commitment="processed"} 300"#,
+            r#"gpa_load_sdk_gpa_stream_errors_total{commitment="confirmed"} 7"#,
+            r#"gpa_load_sdk_account_stream_errors_total{commitment="processed"} 4"#,
         ] {
             assert!(text.contains(line), "missing {line} in {text}");
         }

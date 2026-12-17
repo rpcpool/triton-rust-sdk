@@ -2,7 +2,10 @@
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -131,6 +134,8 @@ struct GpaLane {
     stats: watch::Sender<GpaStats>,
     // Built at the first replay; every replay of the lane shares its one connection.
     replays: Option<transport::ReplayClient>,
+    // The transport adds one per stream attempt that ended with an error.
+    stream_errors: Arc<AtomicU64>,
 }
 
 /// Starts the gPA lane for one commitment and its stream transport.
@@ -173,13 +178,13 @@ pub(super) fn spawn(
         commitment,
         desired_rx,
         commands.clone(),
+        lane.stream_errors.clone(),
         cancel.child_token(),
     ));
-    let task = tokio::spawn(async move {
-        lane.run(receiver, cancel).await;
-        transport_task.abort();
-        let _ = transport_task.await;
-    });
+    let task = tokio::spawn(transport::supervise(
+        lane.run(receiver, cancel),
+        transport_task,
+    ));
     (commands, stats_rx, task)
 }
 
@@ -212,6 +217,7 @@ impl GpaLane {
             cancel,
             stats,
             replays: None,
+            stream_errors: Arc::default(),
         }
     }
 
@@ -440,6 +446,7 @@ impl GpaLane {
             accounts: caches.clone().map(Cache::live_len).sum(),
             data_bytes: caches.map(Cache::data_bytes).sum(),
             queued_commands: 0,
+            stream_errors: self.stream_errors.load(Ordering::Relaxed),
         }
     }
 
@@ -590,6 +597,14 @@ impl GpaLane {
     }
 
     fn set_session(&mut self, session: u64) {
+        // A connect failed before any session: waiting reads and later ones go to RPC.
+        if session == 0 && self.session == 0 && !self.connected {
+            self.connected = true;
+            for waiter in self.waiters.drain(..) {
+                let _ = waiter.send(GpaReply::Rpc);
+            }
+            return;
+        }
         if session == self.session {
             return;
         }
@@ -775,6 +790,7 @@ mod tests {
             accounts,
             data_bytes,
             queued_commands: 0,
+            stream_errors: 0,
         }
     }
 
@@ -1024,6 +1040,58 @@ mod tests {
             "a lost session goes to RPC at once"
         );
         assert!(lane.desired.borrow().owners.contains(&key));
+    }
+
+    // The size check panics the transport task; the lane task must stop with it.
+    #[tokio::test]
+    async fn oversized_subscription_panics_the_lane_task() {
+        let config = AccountSyncConfig {
+            endpoint: "http://127.0.0.1:1".into(),
+            max_subscribe_request_bytes: 1024,
+            ..Default::default()
+        };
+        let rpc = Arc::new(SolanaRpcClient::new_mock("fails".into()));
+        let cancel = CancellationToken::new();
+        let (commands, _stats, task) = spawn(config, CommitmentConfig::confirmed(), rpc, cancel);
+        for _ in 0..100 {
+            let (reply, _) = oneshot::channel();
+            let key = gpa_key(Pubkey::new_unique());
+            let _ = commands.send(GpaCommand::Read { key, reply }).await;
+        }
+        let joined = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the lane task kept running after the transport panicked");
+        assert!(joined.is_err_and(|err| err.is_panic()));
+    }
+
+    // The transport sends Session(0) after a connect that failed (transport.rs `run`).
+    #[tokio::test]
+    async fn failed_first_connect_sends_waiting_and_later_reads_to_rpc() {
+        let mut lane = lane();
+        let key = gpa_key(Pubkey::new_unique());
+        let (reply, mut waiting) = oneshot::channel();
+        lane.handle(GpaCommand::Read {
+            key: key.clone(),
+            reply,
+        });
+        lane.handle(Event::Session(0).into());
+        assert!(
+            matches!(waiting.try_recv(), Ok(GpaReply::Rpc)),
+            "a failed connect releases the waiting read to RPC"
+        );
+        assert!(
+            matches!(read(&mut lane, &key), GpaReply::Rpc),
+            "later reads go to RPC without waiting"
+        );
+        assert!(
+            lane.desired.borrow().owners.contains(&key),
+            "the query stays subscribed, so the transport retries"
+        );
+        lane.handle(Event::Session(2).into());
+        assert!(matches!(
+            read(&mut lane, &key),
+            GpaReply::Load { session: 2 }
+        ));
     }
 
     #[tokio::test]

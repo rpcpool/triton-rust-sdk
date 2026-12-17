@@ -311,15 +311,29 @@ impl AccountSyncRuntime {
         tasks.extend(gpa_lanes.drain().map(|(_, lane)| lane.task));
         drop(gpa_lanes);
         let timeout = self.config().close_timeout;
-        tokio::time::timeout(timeout, async {
-            for task in tasks {
-                task.await?;
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|_| AccountSyncError::CloseTimeout)?
+        tokio::time::timeout(timeout, join_tasks(tasks))
+            .await
+            .map_err(|_| AccountSyncError::CloseTimeout)?
     }
+}
+
+/// Waits for every lane task to end.
+///
+/// # Arguments
+/// * `tasks` - the lane tasks, already cancelled.
+///
+/// # Returns
+/// `Ok(())` when every task ended normally.
+///
+/// # Errors
+/// [`AccountSyncError::TaskJoin`] for the first task that panicked.
+async fn join_tasks(tasks: Vec<JoinHandle<()>>) -> Result<(), AccountSyncError> {
+    let mut result = Ok(());
+    for task in tasks {
+        let joined = task.await.map_err(AccountSyncError::from);
+        result = result.and(joined);
+    }
+    result
 }
 
 /// Copies each lane's latest stats and sets its queue depth from the lane's command sender.
@@ -467,6 +481,113 @@ mod tests {
         assert!(requests.try_recv().is_err());
         runtime.close().await.unwrap();
         server.abort();
+    }
+
+    // A local port with nothing listening: every connect is refused at once.
+    fn refused_endpoint() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        format!("http://{address}")
+    }
+
+    fn gpa_runtime(config: AccountSyncConfig) -> AccountSyncRuntime {
+        let config = AccountSyncConfig {
+            gpa: Some(Default::default()),
+            ..config
+        };
+        AccountSyncRuntime::new(
+            config,
+            Arc::new(SolanaRpcClient::new_mock("succeeds".into())),
+        )
+    }
+
+    // The first read may wait for one connect attempt; the read after it must not wait at all.
+    async fn assert_reads_go_to_rpc_without_waiting(runtime: &AccountSyncRuntime) {
+        let commitment = CommitmentConfig::confirmed();
+        let first = runtime.gpa_read(commitment, GpaKey::new(Pubkey::new_unique(), &[]).unwrap());
+        let (reply, _) = tokio::time::timeout(Duration::from_secs(2), first)
+            .await
+            .expect("first read waited for a connect that had already failed")
+            .unwrap();
+        assert!(matches!(reply, GpaReply::Rpc), "first read goes to RPC");
+        let started = std::time::Instant::now();
+        let key = GpaKey::new(Pubkey::new_unique(), &[]).unwrap();
+        let (reply, _) = runtime.gpa_read(commitment, key).await.unwrap();
+        assert!(matches!(reply, GpaReply::Rpc), "later reads go to RPC");
+        assert!(started.elapsed() < Duration::from_millis(200));
+    }
+
+    #[tokio::test]
+    async fn refused_connect_sends_gpa_reads_to_rpc_without_waiting() {
+        let runtime = gpa_runtime(AccountSyncConfig {
+            endpoint: refused_endpoint(),
+            ..Default::default()
+        });
+        assert_reads_go_to_rpc_without_waiting(&runtime).await;
+        runtime.close().await.unwrap();
+    }
+
+    // The listener is kept open and never accepts, so the TCP connect succeeds and gRPC never answers.
+    #[tokio::test]
+    async fn silent_server_sends_gpa_reads_to_rpc_after_the_connect_timeout() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let runtime = gpa_runtime(AccountSyncConfig {
+            endpoint: format!("http://{}", silent.local_addr().unwrap()),
+            connect_timeout: Duration::from_millis(200),
+            ..Default::default()
+        });
+        assert_reads_go_to_rpc_without_waiting(&runtime).await;
+        runtime.close().await.unwrap();
+        drop(silent);
+    }
+
+    // A panicked lane must not stop close from waiting for the lanes after it.
+    #[tokio::test]
+    async fn join_tasks_waits_for_every_task_after_a_panic() {
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = finished.clone();
+        let tasks = vec![
+            tokio::spawn(async { panic!("lane panicked") }),
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                flag.store(true, Ordering::Release);
+            }),
+        ];
+        let result = join_tasks(tasks).await;
+        assert!(matches!(result, Err(AccountSyncError::TaskJoin(_))));
+        assert!(
+            finished.load(Ordering::Acquire),
+            "close returned before every lane ended"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_connects_are_counted_in_cache_stats() {
+        let commitment = CommitmentConfig::confirmed();
+        let runtime = gpa_runtime(AccountSyncConfig {
+            endpoint: refused_endpoint(),
+            pinned_accounts: HashSet::from([Pubkey::new_unique()]),
+            cache_stats_interval_ms: 10,
+            cache_miss_wait: Duration::from_millis(100),
+            ..Default::default()
+        });
+        runtime.lane(commitment).await.unwrap();
+        let key = GpaKey::new(Pubkey::new_unique(), &[]).unwrap();
+        let _ = runtime.gpa_read(commitment, key).await;
+        let counted = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let stats = runtime.cache_stats().await.unwrap();
+                if stats.accounts[0].stream_errors >= 1 && stats.gpa[0].stream_errors >= 1 {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let stats = runtime.cache_stats().await.unwrap();
+        runtime.close().await.unwrap();
+        counted.unwrap_or_else(|_| panic!("failed connects not counted: {stats:?}"));
     }
 
     #[tokio::test]

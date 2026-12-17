@@ -1,13 +1,20 @@
 use std::{
     collections::{BTreeSet, HashSet},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
+
+use prost::Message;
 
 use solana_account::Account;
 use solana_commitment_config::{CommitmentConfig, CommitmentLevel};
 use solana_pubkey::Pubkey;
 use tokio::{
     sync::{mpsc, watch},
+    task::JoinHandle,
     time::{Instant, MissedTickBehavior, interval_at, sleep},
 };
 use tokio_util::sync::CancellationToken;
@@ -63,11 +70,24 @@ impl Desired {
     }
 }
 
+/// Keeps one subscribe stream open while `desired` is not empty, and reconnects with backoff.
+///
+/// # Arguments
+/// * `config` - the account-sync settings.
+/// * `commitment` - the lane's commitment.
+/// * `desired` - what the stream subscribes to.
+/// * `commands` - the lane's command sender.
+/// * `errors` - counts stream attempts that ended with an error.
+/// * `cancel` - stops the transport.
+///
+/// # Panics
+/// When a subscribe request encodes above `config.max_subscribe_request_bytes`.
 pub(super) async fn run<C: From<Event>>(
     config: AccountSyncConfig,
     commitment: CommitmentConfig,
     mut desired: watch::Receiver<Desired>,
     commands: mpsc::Sender<C>,
+    errors: Arc<AtomicU64>,
     cancel: CancellationToken,
 ) {
     let mut delay = config.reconnect_min_delay;
@@ -89,6 +109,14 @@ pub(super) async fn run<C: From<Event>>(
             _ = cancel.cancelled() => return,
             result = stream_once(&config, commitment, session, &mut desired, &commands, &cancel) => result,
         };
+        if let Err(err) = &result {
+            errors.fetch_add(1, Ordering::Relaxed);
+            // Debug, as Display leaves out the cause. The token never reaches the endpoint URI.
+            log::warn!(
+                "account-sync {:?} stream failed: {err:?}",
+                commitment.commitment
+            );
+        }
         let ended = if is_refused(&result) {
             Event::Refused
         } else {
@@ -112,6 +140,29 @@ pub(super) async fn run<C: From<Event>>(
     }
 }
 
+/// Runs a lane until it ends, then stops its transport task.
+///
+/// # Arguments
+/// * `lane` - the lane's run future.
+/// * `transport` - the task that runs [`run`] for the lane.
+///
+/// # Panics
+/// When the transport task panics, so a lane never serves a stream that stopped for good.
+pub(super) async fn supervise(lane: impl Future<Output = ()>, mut transport: JoinHandle<()>) {
+    tokio::pin!(lane);
+    tokio::select! {
+        _ = &mut lane => {}
+        joined = &mut transport => {
+            if let Err(err) = joined && err.is_panic() {
+                std::panic::resume_unwind(err.into_panic());
+            }
+            return lane.await;
+        }
+    }
+    transport.abort();
+    let _ = transport.await;
+}
+
 /// Streams the account updates of one query from `from_slot` on, for [`REPLAY_WINDOW`].
 ///
 /// The stream sends one request, with `from_slot`, and nothing more. It ignores every error,
@@ -125,6 +176,9 @@ pub(super) async fn run<C: From<Event>>(
 /// * `wrap` - turns each account update into a lane command.
 /// * `commands` - the lane's command sender.
 /// * `cancel` - stops the replay.
+///
+/// # Panics
+/// When the request encodes above the client's `max_subscribe_request_bytes`.
 pub(super) async fn replay<C>(
     client: ReplayClient,
     commitment: CommitmentConfig,
@@ -136,6 +190,7 @@ pub(super) async fn replay<C>(
 ) {
     let mut request = make_request(&wanted, commitment);
     request.from_slot = Some(from_slot);
+    check_request_size(&request, client.max_request_bytes);
     let window = tokio::time::timeout(
         REPLAY_WINDOW,
         forward_replay(client, request, &wrap, &commands),
@@ -171,9 +226,11 @@ async fn stream_once<C: From<Event>>(
     cancel: &CancellationToken,
 ) -> Result<(), AccountSyncError> {
     let request = make_request(&desired.borrow_and_update(), commitment);
+    check_request_size(&request, config.max_subscribe_request_bytes);
+    let opening = tokio::time::timeout(config.connect_timeout, open(config, request));
     let (requests, stream) = tokio::select! {
         _ = cancel.cancelled() => return Ok(()),
-        result = open(config, request) => result?,
+        result = opening => result.map_err(|_| tonic::Status::deadline_exceeded("account-sync connect timed out"))??,
     };
     commands
         .send(Event::Session(session).into())
@@ -197,6 +254,7 @@ type Opened = (
 pub(crate) struct ReplayClient {
     client: Client,
     token: Token,
+    max_request_bytes: usize,
 }
 
 impl ReplayClient {
@@ -212,6 +270,7 @@ impl ReplayClient {
         Ok(Self {
             client: make_client(parsed.endpoint.connect_lazy(), config),
             token: parsed.token,
+            max_request_bytes: config.max_subscribe_request_bytes,
         })
     }
 }
@@ -300,7 +359,7 @@ async fn drive_stream<C: From<Event>>(
     loop {
         tokio::select! {
             changed = desired.changed() => {
-                if changed.is_err() || !send_desired(desired, commitment, requests).await? {
+                if changed.is_err() || !send_desired(desired, commitment, config.max_subscribe_request_bytes, requests).await? {
                     return Ok(());
                 }
             }
@@ -322,6 +381,7 @@ async fn drive_stream<C: From<Event>>(
 async fn send_desired(
     desired: &mut watch::Receiver<Desired>,
     commitment: CommitmentConfig,
+    max_request_bytes: usize,
     requests: &mpsc::Sender<geyser::SubscribeRequest>,
 ) -> Result<bool, AccountSyncError> {
     let request = {
@@ -331,8 +391,18 @@ async fn send_desired(
         }
         make_request(&wanted, commitment)
     };
+    check_request_size(&request, max_request_bytes);
     send(requests, request).await?;
     Ok(true)
+}
+
+// The server refuses a larger request and ends the stream, so the SDK stops before sending it.
+fn check_request_size(request: &geyser::SubscribeRequest, limit: usize) {
+    let size = request.encoded_len();
+    assert!(
+        size <= limit,
+        "account-sync subscribe request is {size} bytes, above max_subscribe_request_bytes ({limit}); subscribe to fewer keys or owners"
+    );
 }
 
 async fn send<T>(sender: &mpsc::Sender<T>, value: T) -> Result<(), AccountSyncError> {
@@ -494,6 +564,7 @@ pub(crate) mod tests {
             CommitmentConfig::confirmed(),
             desired,
             commands,
+            Arc::default(),
             cancel.clone(),
         ));
         let outcome = tokio::time::timeout(Duration::from_secs(5), async {
@@ -608,6 +679,7 @@ pub(crate) mod tests {
                 CommitmentConfig::confirmed(),
                 desired_rx,
                 commands_tx,
+                Arc::default(),
                 cancel.clone(),
             ));
             Self {
@@ -900,6 +972,123 @@ pub(crate) mod tests {
         outcome.expect("replay did not end on the refusal");
     }
 
+    const SMALL_LIMIT: usize = 1024;
+
+    fn limited_config(endpoint: &str) -> AccountSyncConfig {
+        AccountSyncConfig {
+            endpoint: endpoint.into(),
+            max_subscribe_request_bytes: SMALL_LIMIT,
+            ..Default::default()
+        }
+    }
+
+    // About 60 bytes per owner entry, so 100 owners encode far above `SMALL_LIMIT`.
+    fn oversized() -> Desired {
+        let owners = (0..100)
+            .map(|_| GpaKey::new(Pubkey::new_unique(), &[]).unwrap())
+            .collect();
+        Desired {
+            owners,
+            ..Default::default()
+        }
+    }
+
+    // Waits for `task` to panic and returns the panic message.
+    async fn panic_message(task: tokio::task::JoinHandle<()>) -> String {
+        let error = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("no panic: the oversized request was not rejected")
+            .expect_err("the task ended without a panic");
+        let payload = error.into_panic();
+        let text = payload.downcast_ref::<&str>().map(ToString::to_string);
+        text.or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_default()
+    }
+
+    fn assert_names_the_limit(message: &str) {
+        assert!(
+            message.contains("max_subscribe_request_bytes") && message.contains("1024"),
+            "unclear panic message: {message}"
+        );
+    }
+
+    // Fails if a request arrives; the end of a request stream is fine.
+    async fn assert_no_more_requests(server: &mut ReplayServer) {
+        loop {
+            match tokio::time::timeout(Duration::from_millis(300), server.received.recv()).await {
+                Ok(Some(Some(_))) => panic!("the oversized request reached the server"),
+                Ok(Some(None)) => {}
+                _ => return,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_first_request_panics_before_it_is_sent() {
+        let mut server = ReplayServer::start(Ok(Vec::new())).await;
+        let (_desired, desired_rx) = watch::channel(oversized());
+        let (commands, _command_rx) = mpsc::channel::<Event>(8);
+        let task = tokio::spawn(run(
+            limited_config(&server.endpoint),
+            CommitmentConfig::confirmed(),
+            desired_rx,
+            commands,
+            Arc::default(),
+            CancellationToken::new(),
+        ));
+        assert_names_the_limit(&panic_message(task).await);
+        assert_no_more_requests(&mut server).await;
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn oversized_request_update_panics_before_it_is_sent() {
+        let mut server = ReplayServer::start(Ok(Vec::new())).await;
+        let small = only(HashSet::from([Pubkey::new_unique()]));
+        let (desired, desired_rx) = watch::channel(small);
+        let (commands, _command_rx) = mpsc::channel::<Event>(8);
+        let task = tokio::spawn(run(
+            limited_config(&server.endpoint),
+            CommitmentConfig::confirmed(),
+            desired_rx,
+            commands,
+            Arc::default(),
+            CancellationToken::new(),
+        ));
+        let first = tokio::time::timeout(Duration::from_secs(5), server.received.recv()).await;
+        assert!(
+            matches!(first, Ok(Some(Some(_)))),
+            "the small request is sent"
+        );
+        desired.send_replace(oversized());
+        assert_names_the_limit(&panic_message(task).await);
+        assert_no_more_requests(&mut server).await;
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn oversized_replay_request_panics_before_it_is_sent() {
+        let mut server = ReplayServer::start(Ok(Vec::new())).await;
+        let client = ReplayClient::new(&limited_config(&server.endpoint)).unwrap();
+        let wanted = Desired {
+            keys: (0..100).map(|_| Pubkey::new_unique()).collect(),
+            owners: BTreeSet::from([GpaKey::new(Pubkey::new_unique(), &[]).unwrap()]),
+        };
+        let (commands, _forwarded) = mpsc::channel::<StreamAccount>(8);
+        let task = tokio::spawn(replay(
+            client,
+            CommitmentConfig::confirmed(),
+            wanted,
+            40,
+            |account| account,
+            commands,
+            CancellationToken::new(),
+        ));
+        assert_names_the_limit(&panic_message(task).await);
+        assert_no_more_requests(&mut server).await;
+        server.stop().await;
+    }
+
     #[test]
     fn request_uses_full_account_set_and_commitment() {
         let keys = HashSet::from([
@@ -949,6 +1138,35 @@ pub(crate) mod tests {
         assert!(is_refused(&refused));
         assert!(!is_refused(&other));
         assert!(!is_refused(&Ok(())));
+        let timed_out = Err(tonic::Status::deadline_exceeded("connect timed out").into());
+        assert!(!is_refused(&timed_out));
+    }
+
+    #[test]
+    fn request_size_limit_counts_the_exact_encoded_length() {
+        let request = make_request(&oversized(), CommitmentConfig::confirmed());
+        let size = request.encoded_len();
+        check_request_size(&request, size);
+        let below = std::panic::catch_unwind(|| check_request_size(&request, size - 1));
+        assert!(below.is_err(), "one byte over the limit must panic");
+    }
+
+    #[tokio::test]
+    async fn failed_connect_error_text_leaves_out_the_token() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let config = AccountSyncConfig {
+            endpoint: format!("http://{address}/secret-token-value"),
+            ..Default::default()
+        };
+        let request = make_request(&oversized(), CommitmentConfig::confirmed());
+        let Err(err) = open(&config, request).await else {
+            panic!("connect to a closed port succeeded");
+        };
+        let text = format!("{err:?}");
+        assert!(text.contains("Transport"), "{text}");
+        assert!(!text.contains("secret-token-value"), "{text}");
     }
 
     #[test]
