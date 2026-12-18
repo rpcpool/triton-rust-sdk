@@ -1,14 +1,21 @@
 //! Calls each request of the requests file through the SDK gPA cache until SIGINT or SIGTERM.
-//! Exports call latency, errors, answer size, SDK cache size and memory as Prometheus metrics.
+//! Exports call latency, errors, answer size, SDK cache size, memory and SDK-versus-RPC checks.
 
 use std::{
-    collections::HashSet, env, net::SocketAddr, process::ExitCode, sync::Arc, time::Duration,
+    collections::{HashMap, HashSet},
+    env,
+    hash::{DefaultHasher, Hash, Hasher},
+    net::SocketAddr,
+    process::ExitCode,
+    sync::Arc,
+    time::Duration,
 };
 
 use metrics::{Counter, Gauge, Histogram, counter, gauge, histogram};
 use metrics_exporter_prometheus::{BuildError, PrometheusBuilder};
 use serde::Deserialize;
 use serde_json::Value;
+use solana_account_decoder_client_types::{UiAccount, UiAccountData};
 use solana_pubkey::Pubkey;
 use solana_rpc_client_api::config::RpcProgramAccountsConfig;
 use tokio::{
@@ -21,6 +28,9 @@ use triton_sdk::{AccountSyncConfig, CacheStats, Configured, GpaConfig, RpcClient
 const DEFAULT_RATE: &str = "10";
 const DEFAULT_METRICS_ADDR: &str = "0.0.0.0:9100";
 const STATS_PERIOD: Duration = Duration::from_secs(5);
+const DEFAULT_CHECK_PERIOD: &str = "10";
+/// Wait before a mismatch is checked again, as the SDK may be a few slots behind RPC.
+const CHECK_RETRY_WAIT: Duration = Duration::from_secs(1);
 
 /// Upper bounds, in seconds, of the call latency histogram buckets.
 const BUCKETS: [f64; 18] = [
@@ -37,6 +47,8 @@ struct Settings {
     metrics_addr: SocketAddr,
     account_sync_url: String,
     rpc_url: String,
+    /// Time between two SDK-versus-RPC checks, or `None` when checks are off.
+    check_period: Option<Duration>,
 }
 
 /// One getProgramAccounts call to repeat, taken from the requests file.
@@ -93,12 +105,17 @@ async fn run() -> Result<(), String> {
         gpa: Some(GpaConfig::default()),
         ..Default::default()
     };
-    let client = RpcClient::new(settings.rpc_url)
+    let client = RpcClient::new(settings.rpc_url.clone())
         .with_account_sync(config)
         .map_err(|_| "ACCOUNT_SYNC_URL is not a valid account-sync endpoint".to_string())?;
+    let requests: Vec<Arc<Request>> = settings.requests.into_iter().map(Arc::new).collect();
     let mut tasks = JoinSet::new();
-    start_tickers(&mut tasks, &client, settings.requests, &settings.periods);
+    start_tickers(&mut tasks, &client, &requests, &settings.periods);
     tasks.spawn(stats_loop(client.clone()));
+    if let Some(period) = settings.check_period {
+        let rpc = RpcClient::new(settings.rpc_url);
+        tasks.spawn(check_loop(client.clone(), rpc, requests, period));
+    }
     wait_for_signal().await?;
     tasks.abort_all();
     if client.close().await.is_err() {
@@ -119,7 +136,31 @@ fn settings() -> Result<Settings, String> {
         metrics_addr: metrics_addr()?,
         account_sync_url: required("ACCOUNT_SYNC_URL")?,
         rpc_url: rpc_url()?,
+        check_period: parse_check_period(
+            &env::var("CHECK_PERIOD").unwrap_or_else(|_| DEFAULT_CHECK_PERIOD.to_string()),
+        )?,
     })
+}
+
+/// Parses `CHECK_PERIOD`, the seconds between two SDK-versus-RPC checks.
+///
+/// # Arguments
+/// * `text` - The variable's value.
+///
+/// # Returns
+/// The period, or `None` for `0`, which turns checks off.
+///
+/// # Errors
+/// A message when the value is not a finite number of seconds, zero or above.
+fn parse_check_period(text: &str) -> Result<Option<Duration>, String> {
+    let period = text
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|seconds| *seconds >= 0.0)
+        .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+        .ok_or("CHECK_PERIOD must be a number of seconds, or 0 to turn checks off")?;
+    Ok((!period.is_zero()).then_some(period))
 }
 
 fn required(name: &str) -> Result<String, String> {
@@ -269,14 +310,14 @@ fn start_offset(period: Duration, index: usize, count: usize) -> Duration {
 fn start_tickers(
     tasks: &mut JoinSet<()>,
     client: &RpcClient<Configured>,
-    requests: Vec<Request>,
+    requests: &[Arc<Request>],
     periods: &[Duration],
 ) {
     let now = Instant::now();
     let count = requests.len();
-    for (index, (request, &period)) in requests.into_iter().zip(periods).enumerate() {
+    for (index, (request, &period)) in requests.iter().zip(periods).enumerate() {
         let start = now + start_offset(period, index, count);
-        tasks.spawn(ticker(client.clone(), Arc::new(request), start, period));
+        tasks.spawn(ticker(client.clone(), request.clone(), start, period));
     }
 }
 
@@ -319,6 +360,210 @@ async fn stats_loop(client: RpcClient<Configured>) {
         if let Some(bytes) = resident_bytes() {
             record_resident(bytes);
         }
+    }
+}
+
+// Checks one request per period against RPC, in file order, round and round.
+async fn check_loop(
+    sdk: RpcClient<Configured>,
+    rpc: RpcClient,
+    requests: Vec<Arc<Request>>,
+    period: Duration,
+) {
+    let mut ticks = interval(period);
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    for request in requests.iter().cycle() {
+        ticks.tick().await;
+        let outcome = check(&sdk, &rpc, request).await;
+        record_check(&request.name, &outcome);
+    }
+}
+
+/// The result of comparing one SDK answer with RPC.
+#[derive(Debug, PartialEq)]
+enum Check {
+    /// The SDK matched RPC. `skipped` accounts changed between the two RPC reads.
+    Match { skipped: usize },
+    /// The SDK differed from RPC, for the given reason.
+    Mismatch(String),
+    /// An RPC read failed, so nothing was compared.
+    RpcError,
+    /// The SDK call failed, so nothing was compared.
+    SdkError,
+}
+
+impl Check {
+    /// Returns the `result` label of `gpa_load_check_total`.
+    fn label(&self) -> &'static str {
+        match self {
+            Check::Match { .. } => "match",
+            Check::Mismatch(_) => "mismatch",
+            Check::RpcError => "rpc_error",
+            Check::SdkError => "sdk_error",
+        }
+    }
+}
+
+// A mismatch counts only when it is still there after CHECK_RETRY_WAIT.
+async fn check(sdk: &RpcClient<Configured>, rpc: &RpcClient, request: &Request) -> Check {
+    let first = check_once(sdk, rpc, request).await;
+    if !matches!(first, Check::Mismatch(_)) {
+        return first;
+    }
+    tokio::time::sleep(CHECK_RETRY_WAIT).await;
+    check_once(sdk, rpc, request).await
+}
+
+// Reads RPC, then the SDK, then RPC again. Each answer is reduced to fingerprints at once,
+// so a large answer is not held three times.
+async fn check_once(sdk: &RpcClient<Configured>, rpc: &RpcClient, request: &Request) -> Check {
+    let read_rpc = || async {
+        rpc.get_program_ui_accounts_with_config(&request.program, request.config.clone())
+            .await
+            .ok()
+            .map(fingerprints)
+    };
+    let Some(before) = read_rpc().await else {
+        return Check::RpcError;
+    };
+    let Ok(answer) = sdk
+        .get_program_ui_accounts_with_config(&request.program, request.config.clone())
+        .await
+    else {
+        return Check::SdkError;
+    };
+    let count = answer.len();
+    let got = fingerprints(answer);
+    if got.len() != count {
+        return Check::Mismatch("the SDK returned a pubkey twice".to_string());
+    }
+    let Some(after) = read_rpc().await else {
+        return Check::RpcError;
+    };
+    compare(&got, &before, &after)
+}
+
+/// What a check compares of one account: every field, with the data as a hash of its bytes.
+#[derive(Debug, PartialEq)]
+struct Fingerprint {
+    lamports: u64,
+    owner: String,
+    executable: bool,
+    rent_epoch: u64,
+    space: Option<u64>,
+    data: u64,
+}
+
+impl Fingerprint {
+    /// Reduces one account of an answer to its fingerprint.
+    ///
+    /// # Arguments
+    /// * `account` - The account, in any encoding.
+    ///
+    /// # Returns
+    /// The fingerprint. Binary data is hashed decoded, so two zstd encoders of the same bytes match.
+    fn of(account: &UiAccount) -> Self {
+        Self {
+            lamports: account.lamports,
+            owner: account.owner.clone(),
+            executable: account.executable,
+            rent_epoch: account.rent_epoch,
+            space: account.space,
+            data: data_hash(&account.data),
+        }
+    }
+}
+
+type Fingerprints = HashMap<Pubkey, Fingerprint>;
+
+/// Reduces an answer to fingerprints by pubkey, dropping each account as it goes.
+///
+/// # Arguments
+/// * `accounts` - A getProgramAccounts answer.
+///
+/// # Returns
+/// One fingerprint per pubkey. A repeated pubkey keeps one entry, so the map is shorter.
+fn fingerprints(accounts: Vec<(Pubkey, UiAccount)>) -> Fingerprints {
+    accounts
+        .into_iter()
+        .map(|(key, account)| (key, Fingerprint::of(&account)))
+        .collect()
+}
+
+fn data_hash(data: &UiAccountData) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    match data.decode() {
+        Some(bytes) => bytes.hash(&mut hasher),
+        None => serde_json::to_string(data)
+            .unwrap_or_default()
+            .hash(&mut hasher),
+    }
+    hasher.finish()
+}
+
+/// Compares the SDK answer with two RPC reads, one before it and one after.
+///
+/// The SDK must hold every key both RPC reads hold and no key neither holds. An account must
+/// equal RPC only when both RPC reads agree on it; the others are counted as skipped.
+///
+/// # Arguments
+/// * `got` - The SDK answer.
+/// * `before` - The RPC read before the SDK call.
+/// * `after` - The RPC read after the SDK call.
+///
+/// # Returns
+/// [`Check::Match`] with the skipped count, or [`Check::Mismatch`] naming the first difference.
+fn compare(got: &Fingerprints, before: &Fingerprints, after: &Fingerprints) -> Check {
+    if let Some(key) = before
+        .keys()
+        .find(|key| after.contains_key(*key) && !got.contains_key(*key))
+    {
+        return Check::Mismatch(format!("missing account {key}"));
+    }
+    let mut skipped = 0;
+    for (key, account) in got {
+        match (before.get(key), after.get(key)) {
+            (None, None) => return Check::Mismatch(format!("extra account {key}")),
+            (Some(rpc), Some(again)) if rpc == again && rpc != account => {
+                let field = differing_field(rpc, account);
+                return Check::Mismatch(format!("account {key} differs in {field}"));
+            }
+            (Some(rpc), Some(again)) if rpc == again => {}
+            _ => skipped += 1,
+        }
+    }
+    Check::Match { skipped }
+}
+
+fn differing_field(rpc: &Fingerprint, sdk: &Fingerprint) -> &'static str {
+    [
+        ("lamports", rpc.lamports != sdk.lamports),
+        ("data", rpc.data != sdk.data),
+        ("owner", rpc.owner != sdk.owner),
+        ("executable", rpc.executable != sdk.executable),
+        ("rentEpoch", rpc.rent_epoch != sdk.rent_epoch),
+        ("space", rpc.space != sdk.space),
+    ]
+    .into_iter()
+    .find_map(|(field, differs)| differs.then_some(field))
+    .unwrap_or("an unknown field")
+}
+
+/// Counts one check in `gpa_load_check_total` and prints the reason of a mismatch.
+///
+/// # Arguments
+/// * `name` - The request name.
+/// * `outcome` - The check result. Errors are not printed: they can hold the RPC URL.
+fn record_check(name: &str, outcome: &Check) {
+    counter!("gpa_load_check_total", NAME_LABEL => name.to_string(), "result" => outcome.label())
+        .increment(1);
+    match outcome {
+        Check::Match { skipped } => {
+            counter!("gpa_load_check_skipped_accounts_total", NAME_LABEL => name.to_string())
+                .increment(*skipped as u64);
+        }
+        Check::Mismatch(reason) => eprintln!("gpa-load: check {name}: {reason}"),
+        Check::RpcError | Check::SdkError => {}
     }
 }
 
@@ -458,6 +703,8 @@ fn parse_vm_rss(status: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use solana_account_decoder::encode_ui_account;
+    use solana_account_decoder_client_types::UiAccountEncoding;
     use triton_sdk::{AccountStats, CommitmentConfig, GpaStats};
 
     const SYSTEM_PROGRAM: &str = "11111111111111111111111111111111";
@@ -702,5 +949,132 @@ mod tests {
         if cfg!(target_os = "linux") {
             assert!(resident_bytes().unwrap() > 0);
         }
+    }
+
+    #[test]
+    fn check_period_parses_seconds_and_zero_turns_checks_off() {
+        assert_eq!(
+            parse_check_period(" 10 "),
+            Ok(Some(Duration::from_secs(10)))
+        );
+        assert_eq!(
+            parse_check_period("0.5"),
+            Ok(Some(Duration::from_millis(500)))
+        );
+        assert_eq!(parse_check_period("0"), Ok(None));
+        for bad in ["-1", "abc", "", "NaN", "inf", "1e300"] {
+            assert!(parse_check_period(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    fn ui_account(lamports: u64, data: &[u8], encoding: UiAccountEncoding) -> UiAccount {
+        let account = solana_account::Account {
+            lamports,
+            data: data.to_vec(),
+            owner: Pubkey::new_from_array([9; 32]),
+            executable: false,
+            rent_epoch: u64::MAX,
+        };
+        encode_ui_account(&Pubkey::default(), &account, encoding, None, None)
+    }
+
+    fn print(lamports: u64, data: &[u8]) -> Fingerprint {
+        Fingerprint::of(&ui_account(lamports, data, UiAccountEncoding::Base64))
+    }
+
+    fn key(byte: u8) -> Pubkey {
+        Pubkey::new_from_array([byte; 32])
+    }
+
+    fn map(entries: &[(u8, u64, &[u8])]) -> Fingerprints {
+        entries
+            .iter()
+            .map(|&(byte, lamports, data)| (key(byte), print(lamports, data)))
+            .collect()
+    }
+
+    #[test]
+    fn equal_answers_match() {
+        let rpc = map(&[(1, 10, b"a"), (2, 20, b"b")]);
+        assert_eq!(
+            compare(&map(&[(1, 10, b"a"), (2, 20, b"b")]), &rpc, &rpc),
+            Check::Match { skipped: 0 }
+        );
+    }
+
+    #[test]
+    fn account_missing_from_the_sdk_is_a_mismatch() {
+        let rpc = map(&[(1, 10, b"a"), (2, 20, b"b")]);
+        let got = map(&[(1, 10, b"a")]);
+        assert_eq!(
+            compare(&got, &rpc, &rpc),
+            Check::Mismatch(format!("missing account {}", key(2)))
+        );
+    }
+
+    #[test]
+    fn account_in_neither_rpc_read_is_a_mismatch() {
+        let rpc = map(&[(1, 10, b"a")]);
+        let got = map(&[(1, 10, b"a"), (3, 30, b"c")]);
+        assert_eq!(
+            compare(&got, &rpc, &rpc),
+            Check::Mismatch(format!("extra account {}", key(3)))
+        );
+    }
+
+    #[test]
+    fn accounts_that_changed_between_rpc_reads_are_skipped() {
+        // Account 1 changed, account 2 was created and account 3 was closed between the reads.
+        let before = map(&[(1, 10, b"a"), (3, 30, b"c")]);
+        let after = map(&[(1, 11, b"a"), (2, 20, b"b")]);
+        let got = map(&[(1, 99, b"a"), (2, 20, b"b"), (3, 30, b"c")]);
+        assert_eq!(compare(&got, &before, &after), Check::Match { skipped: 3 });
+    }
+
+    #[test]
+    fn stale_data_or_lamports_are_named_in_the_mismatch() {
+        let rpc = map(&[(1, 10, b"new")]);
+        let stale_data = map(&[(1, 10, b"old")]);
+        let stale_lamports = map(&[(1, 9, b"new")]);
+        let differs =
+            |field: &str| Check::Mismatch(format!("account {} differs in {field}", key(1)));
+        assert_eq!(compare(&stale_data, &rpc, &rpc), differs("data"));
+        assert_eq!(compare(&stale_lamports, &rpc, &rpc), differs("lamports"));
+    }
+
+    #[test]
+    fn zstd_and_base64_of_the_same_bytes_match() {
+        let data = vec![7; 4096];
+        let zstd = ui_account(10, &data, UiAccountEncoding::Base64Zstd);
+        assert!(matches!(
+            zstd.data,
+            UiAccountData::Binary(_, UiAccountEncoding::Base64Zstd)
+        ));
+        assert_eq!(Fingerprint::of(&zstd), print(10, &data));
+        assert_ne!(print(10, &data), print(10, &[7; 4095]));
+    }
+
+    #[test]
+    fn repeated_pubkey_shortens_the_fingerprints() {
+        let account = ui_account(10, b"a", UiAccountEncoding::Base64);
+        let answer = vec![(key(1), account.clone()), (key(1), account)];
+        assert_eq!(fingerprints(answer).len(), 1);
+    }
+
+    #[test]
+    fn checks_render_per_request_and_result() {
+        let text = render(|| {
+            record_check("a", &Check::Match { skipped: 2 });
+            record_check("a", &Check::Mismatch("x".to_string()));
+            record_check("a", &Check::RpcError);
+            record_check("a", &Check::SdkError);
+        });
+        let label = r#"gpa_load_request_name="a""#;
+        for result in ["match", "mismatch", "rpc_error", "sdk_error"] {
+            let line = format!(r#"gpa_load_check_total{{{label},result="{result}"}} 1"#);
+            assert!(text.contains(&line), "missing {line} in {text}");
+        }
+        let line = format!("gpa_load_check_skipped_accounts_total{{{label}}} 2");
+        assert!(text.contains(&line), "missing {line} in {text}");
     }
 }

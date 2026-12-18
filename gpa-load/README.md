@@ -31,6 +31,7 @@ curl -s localhost:9100/metrics
 | `RPC_URL` | required if `RPC_URL_FILE` is unset | The RPC URL. |
 | `RATE` | `10` | Total calls per second over all requests. |
 | `METRICS_ADDR` | `0.0.0.0:9100` | Address of the `/metrics` listener. |
+| `CHECK_PERIOD` | `10` | Seconds between two SDK-versus-RPC checks. `0` turns checks off. |
 
 The client uses the default commitment, `finalized`. A request that sets its own `commitment` uses that. The program never prints the RPC URL or SDK error text, because they can hold an API token.
 
@@ -111,8 +112,14 @@ Request `i` runs every `sum_of_weights / (RATE * weight_i)` seconds. In the exam
 | `gpa_load_sdk_account_data_size_bytes` | gauge | `commitment` | Account data in the account cache. |
 | `gpa_load_sdk_account_stream_errors_total` | counter | `commitment` | Account stream attempts that ended with an error. |
 | `process_resident_memory_bytes` | gauge | | Resident memory, from `VmRSS` in `/proc/self/status`. Linux only. |
+| `gpa_load_check_total` | counter | `gpa_load_request_name`, `result` | SDK-versus-RPC checks. `result` is `match`, `mismatch`, `rpc_error` or `sdk_error`. |
+| `gpa_load_check_skipped_accounts_total` | counter | `gpa_load_request_name` | Accounts a matching check skipped, because they changed between the two RPC reads. |
 
 The SDK cache and memory metrics update every 5 seconds. The `gpa_load_sdk_account_*` metrics fill only for `jsonParsed` requests to the token program, because only those need mint data.
+
+## SDK-versus-RPC checks
+
+Every `CHECK_PERIOD`, gpa-load checks the next request of the file, in order. It reads RPC with a plain client, then the SDK, then RPC again. The SDK must hold every account that both RPC reads hold, and no account that neither holds. An account must equal RPC only when both RPC reads agree on it. Data is compared decoded, so two zstd encoders of the same bytes match. A mismatch is checked again after 1 s, and counts only if it is still there. Its reason goes to stderr. A check makes two RPC calls, and a large answer needs memory for one extra copy while it is read.
 
 ## Reading the cache hit rate
 

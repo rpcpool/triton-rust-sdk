@@ -1494,12 +1494,15 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
 name = "gpa-load"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "metrics",
  "metrics-exporter-prometheus",
  "serde",
  "serde_json",
+ "solana-account",
+ "solana-account-decoder",
+ "solana-account-decoder-client-types",
  "solana-pubkey 4.4.0",
  "solana-rpc-client-api",
  "tokio",
