@@ -1,0 +1,122 @@
+[
+  {
+    "name": "01_perps_position_requests_by_type",
+    "values": "Jupiter Perps PositionRequest discriminator; request type byte 1",
+    "program": "PERPHjGBqRHArX4DySjwM6UJHiR3sWAatqfdBS2qQJu",
+    "config": {"encoding": "base64", "commitment": "confirmed", "filters": [{"memcmp": {"offset": 0, "bytes": "32tkJosYU3Z", "encoding": "base58"}}, {"memcmp": {"offset": 201, "bytes": "2", "encoding": "base58"}}]}
+  },
+  {
+    "name": "02_stake_by_withdrawer",
+    "values": "Jito stake pool withdraw authority",
+    "program": "Stake11111111111111111111111111111111111111",
+    "config": {"commitment": "confirmed", "encoding": "base64", "filters": [{"memcmp": {"offset": 44, "bytes": "6iQKfEyhr3bZMotVkW6beNZz5CPAkiwvgV2CTje9pVSS"}}]}
+  },
+  {
+    "name": "03_ser2_full_scan",
+    "values": "no filters",
+    "program": "ser2VaTMAcYTaauMrTSfSrxBaUDq7BLNs2xfUugTAGv",
+    "config": {"encoding": "base64"}
+  },
+  {
+    "name": "04_dlmm_positions_by_pair_and_owner",
+    "values": "Meteora DLMM PositionV2 discriminator; one owner and LB pair from chain data",
+    "program": "LBUZKhRxPF3XUpBCjp4YzTKgLccjZhTSDM9YuVaPwxo",
+    "config": {"encoding": "base64", "commitment": "confirmed", "filters": [{"memcmp": {"offset": 0, "bytes": "LgkNAEYaVX3", "encoding": "base58"}}, {"memcmp": {"offset": 40, "bytes": "HWJyroMFiie1k3CFWtBrzJL6fhMdpshrzQ1anPNV5bKH", "encoding": "base58"}}, {"memcmp": {"offset": 8, "bytes": "4tzcBaHpoH1wceywe7vzcYkgBesSi2WjygQr7oHSbCBt", "encoding": "base58"}}], "dataSlice": {"offset": 0, "length": 0}}
+  },
+  {
+    "name": "05_token_holders_json_parsed",
+    "values": "a Jupiter Lend fToken mint, read from the jup3 Lending account",
+    "program": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+    "config": {"filters": [{"dataSize": 165}, {"memcmp": {"offset": 0, "bytes": "GcV9tEj62VncGithz4o4N9x6HWXARxuRgEAYk9zahNA8", "encoding": "base58"}}], "encoding": "jsonParsed", "commitment": "confirmed"}
+  },
+  {
+    "name": "06_perps_positions_by_owner",
+    "values": "Jupiter Perps Position discriminator; one owner from chain data",
+    "program": "PERPHjGBqRHArX4DySjwM6UJHiR3sWAatqfdBS2qQJu",
+    "config": {"encoding": "base64", "commitment": "confirmed", "filters": [{"memcmp": {"offset": 0, "bytes": "VZMoMoKgZQb", "encoding": "base58"}}, {"memcmp": {"offset": 8, "bytes": "5GwZJTrGgYrr3cgQmpqWVNRmLRVrcWif74DG6UpKaNbr", "encoding": "base58"}}]}
+  },
+  {
+    "name": "07_yolov_positions_by_owner_bytes",
+    "values": "Position discriminator; 8 bytes of one owner key at offset 16",
+    "program": "yoLovHV5eT4DNPMG2Bu1NLmq8nVygEAPrNT1Rx6vWFA",
+    "config": {"encoding": "base64", "commitment": "confirmed", "filters": [{"memcmp": {"offset": 0, "bytes": "VZMoMoKgZQb", "encoding": "base58"}}, {"memcmp": {"offset": 16, "bytes": "K8CpgXhV3VE", "encoding": "base58"}}], "withContext": true, "minContextSlot": 0}
+  },
+  {
+    "name": "08_yolov_positions_by_owner_and_status",
+    "values": "Position discriminator; one owner from chain data; status byte 0",
+    "program": "yoLovHV5eT4DNPMG2Bu1NLmq8nVygEAPrNT1Rx6vWFA",
+    "config": {"encoding": "base64", "commitment": "confirmed", "filters": [{"memcmp": {"offset": 0, "bytes": "VZMoMoKgZQb", "encoding": "base58"}}, {"memcmp": {"offset": 8, "bytes": "Bv11gcCuJwbf1Y4zP6x9NRQi9VvH395P1yFFAt4kj4rJ", "encoding": "base58"}}, {"memcmp": {"offset": 114, "bytes": "1", "encoding": "base58"}}], "withContext": true, "minContextSlot": 0}
+  },
+  {
+    "name": "09_klend_obligations_by_owner",
+    "values": "Kamino Obligation discriminator; Kamino main market; one owner from chain data",
+    "program": "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD",
+    "config": {"filters": [{"dataSize": 3344}, {"memcmp": {"offset": 0, "bytes": "VEdzkJnDweW", "encoding": "base58"}}, {"memcmp": {"offset": 64, "bytes": "6xoSvjbsYTeaST4DvH669qvPQe3WjWjyigDWSq5DLYn", "encoding": "base58"}}, {"memcmp": {"offset": 32, "bytes": "7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF", "encoding": "base58"}}], "encoding": "base64", "commitment": "confirmed"}
+  },
+  {
+    "name": "10_dove_accounts_by_type",
+    "values": "most common 8-byte account tag of the program",
+    "program": "DoVEsk76QybCEHQGzkvYPWLQu9gzNoZZZt3TPiL597e",
+    "config": {"encoding": "base64", "commitment": "confirmed", "filters": [{"memcmp": {"offset": 0, "bytes": "YgUgfDMcYv7", "encoding": "base58"}}]}
+  },
+  {
+    "name": "11_val_accounts_by_type_zstd",
+    "values": "most common 8-byte account tag of the program",
+    "program": "VALaaymxQh2mNy2trH9jUqHT1mTow76wpTcGmSWSwJe",
+    "config": {"encoding": "base64+zstd", "commitment": "confirmed", "withContext": true, "filters": [{"memcmp": {"offset": 0, "bytes": "bTypv313UGm"}}]}
+  },
+  {
+    "name": "12_token_holders_base64",
+    "values": "same mint as shape 05",
+    "program": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+    "config": {"commitment": "confirmed", "filters": [{"dataSize": 165}, {"memcmp": {"offset": 0, "bytes": "GcV9tEj62VncGithz4o4N9x6HWXARxuRgEAYk9zahNA8", "encoding": "base58"}}], "encoding": "base64", "withContext": true}
+  },
+  {
+    "name": "13_dz_full_scan",
+    "values": "no filters",
+    "program": "DZtnuQ839pSaDMFG5q1ad2V95G82S5EC4RrB3Ndw2Heb",
+    "config": {"encoding": "base64"}
+  },
+  {
+    "name": "14_jupiter_lend_by_mint",
+    "values": "Jupiter Lend Lending discriminator; one fToken mint from the Lending account",
+    "program": "jup3YeL8QhtSx1e253b2FDvsMNC87fDrgQZivbrndc9",
+    "config": {"encoding": "base64", "commitment": "confirmed", "filters": [{"memcmp": {"offset": 0, "bytes": "PiDuNSLmEPr", "encoding": "base58"}}, {"memcmp": {"offset": 40, "bytes": "j14XLJZSVMcUYpAfajdZRpnfHUpJieZHS4aPektLWvh", "encoding": "base58"}}]}
+  },
+  {
+    "name": "15_klend_reserves_by_market_processed",
+    "values": "Kamino main market",
+    "program": "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD",
+    "config": {"filters": [{"dataSize": 8624}, {"memcmp": {"offset": 32, "bytes": "7u3HeHxYDLhnCoErrtycNokbQYbWGzLs6JSDqGAv5PfF", "encoding": "base58"}}], "encoding": "base64", "commitment": "processed"}
+  },
+  {
+    "name": "16_yolov_positions_by_market_and_status",
+    "values": "Position discriminator; one Market account of the program; status byte 1",
+    "program": "yoLovHV5eT4DNPMG2Bu1NLmq8nVygEAPrNT1Rx6vWFA",
+    "config": {"encoding": "base64", "commitment": "confirmed", "filters": [{"memcmp": {"offset": 0, "bytes": "VZMoMoKgZQb", "encoding": "base58"}}, {"memcmp": {"offset": 40, "bytes": "4ohWGDrmqdiEHinL5Kf2BYzM9UVSe3RJ1bzoveHehiwj", "encoding": "base58"}}, {"memcmp": {"offset": 114, "bytes": "2", "encoding": "base58"}}], "withContext": true, "minContextSlot": 0}
+  },
+  {
+    "name": "17_stake_pool_accounts_finalized",
+    "values": "Jito stake pool withdraw authority as staker and withdrawer",
+    "program": "Stake11111111111111111111111111111111111111",
+    "config": {"commitment": "finalized", "encoding": "base64", "filters": [{"dataSize": 200}, {"memcmp": {"offset": 12, "bytes": "6iQKfEyhr3bZMotVkW6beNZz5CPAkiwvgV2CTje9pVSS"}}, {"memcmp": {"offset": 44, "bytes": "6iQKfEyhr3bZMotVkW6beNZz5CPAkiwvgV2CTje9pVSS"}}], "withContext": true, "minContextSlot": 0}
+  },
+  {
+    "name": "18_3zzu_positions_by_key",
+    "values": "Position discriminator; one key at offset 8 from chain data",
+    "program": "3ZZuTbwC6aJbvteyVxXUS7gtFYdf7AuXeitx6VyvjvUp",
+    "config": {"encoding": "base64", "commitment": "finalized", "filters": [{"memcmp": {"offset": 0, "bytes": "VZMoMoKgZQb", "encoding": "base58"}}, {"memcmp": {"offset": 8, "bytes": "9dkK2st7jNnzFXPRL6uX97pskiAQWmVtW3ypQ7rd6uw2", "encoding": "base58"}}]}
+  },
+  {
+    "name": "19_stake_pool_accounts_confirmed",
+    "values": "same as shape 17",
+    "program": "Stake11111111111111111111111111111111111111",
+    "config": {"commitment": "confirmed", "encoding": "base64", "filters": [{"dataSize": 200}, {"memcmp": {"offset": 12, "bytes": "6iQKfEyhr3bZMotVkW6beNZz5CPAkiwvgV2CTje9pVSS"}}, {"memcmp": {"offset": 44, "bytes": "6iQKfEyhr3bZMotVkW6beNZz5CPAkiwvgV2CTje9pVSS"}}], "withContext": true, "minContextSlot": 0}
+  },
+  {
+    "name": "20_slend_obligations_keys_only",
+    "values": "one lending market and one key at offset 2287 from chain data",
+    "program": "SLendK7ySfcEzyaFqy93gDnD3RtrpXJcnRwb6zFHJSh",
+    "config": {"filters": [{"dataSize": 3344}, {"memcmp": {"offset": 32, "bytes": "FvPV1kJMiWRmunFpkrcsY1ecoPRTw6bmQXeA4vQ6Xn2Y", "encoding": "base58"}}, {"memcmp": {"offset": 2287, "bytes": "4uQeVj5tqViQh7yWWGStvkEG1Zmhx6uasJtWCJziofM", "encoding": "base58"}}], "dataSlice": {"offset": 0, "length": 0}, "encoding": "base64", "commitment": "processed"}
+  }
+]
