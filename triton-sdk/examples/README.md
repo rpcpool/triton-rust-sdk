@@ -21,6 +21,8 @@ Run the commands below from the repository root.
 | [Temporary subscription](dynamic.rs) | Read without pinning, wait past a two-second subscription lifetime and a refresh interval, then read again. | `cargo run -p triton-sdk --example dynamic` |
 | [Multiple accounts](get_multiple_accounts_grpc.rs) | Read two keys plus a duplicate and print the results in input order. | `cargo run -p triton-sdk --example get_multiple_accounts_grpc` |
 | [Account lifecycle](account_lifecycle_grpc.rs) | Add, read, remove, re-add, and replace pinned accounts. Inspect the current set with `account_sync_config()`. | `cargo run -p triton-sdk --example account_lifecycle_grpc` |
+| [Program accounts timings](get_program_accounts_latency.rs) | Turn on the `getProgramAccounts` cache with `GpaConfig`, call a 7.7 MB query (every Kamino Lend reserve) every 500 ms, and print each call's duration and account count until Ctrl+C. The first call loads from RPC; later calls come from the cache. Run with `--release`. | `cargo run -p triton-sdk --example get_program_accounts_latency` |
+| [Cache stats](cache_stats.rs) | Turn on the `getProgramAccounts` cache, read three accounts and every Kamino Lend reserve (7.7 MB), then print `cache_stats()` every 2 s until Ctrl+C. Each line shows one cache per commitment. | `cargo run -p triton-sdk --example cache_stats` |
 | [Read timings](compare_multiple_accounts_latency.rs) | Read the same 100 accounts as the JS comparison. Print timings for new matching results until interrupted. | `cargo run -p triton-sdk --example compare_multiple_accounts_latency` |
 
 ## Reading the output
