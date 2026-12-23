@@ -51,4 +51,6 @@ pub struct GpaStats {
     pub queued_commands: usize,
     /// Stream attempts that ended with an error, a failed connect included, since the start.
     pub stream_errors: u64,
+    /// Live cached accounts that a stream write marked as gone, once per query, since the start.
+    pub stream_tombstones: u64,
 }

@@ -26,18 +26,21 @@ use yellowstone_account_sync_proto::{
     account_sync::yellowstone_account_sync_grpc_service_client::YellowstoneAccountSyncGrpcServiceClient,
     geyser::{
         self, subscribe_request_filter_accounts_filter::Filter,
+        subscribe_request_filter_accounts_filter_lamports::Cmp,
         subscribe_request_filter_accounts_filter_memcmp::Data, subscribe_update::UpdateOneof,
     },
 };
 
 use super::{
     endpoint::GrpcEndpoint,
-    gpa::{GpaFilter, GpaKey},
+    gpa::{GpaFilter, GpaKey, is_token_program},
 };
 use crate::{config::AccountSyncConfig, error::AccountSyncError};
 
 /// How long a replay stream stays open after a first load.
 const REPLAY_WINDOW: Duration = Duration::from_secs(3);
+
+const SYSTEM_PROGRAM: Pubkey = Pubkey::from_str_const("11111111111111111111111111111111");
 
 pub(crate) struct StreamAccount {
     pub key: Pubkey,
@@ -429,10 +432,16 @@ fn make_request(desired: &Desired, commitment: CommitmentConfig) -> geyser::Subs
         };
         request.accounts.insert("accounts".into(), accounts);
     }
+    let mut programs = HashSet::new();
     for (index, owner) in desired.owners.iter().enumerate() {
-        request
-            .accounts
-            .insert(format!("gpa_{index}"), owner_entry(owner));
+        if is_token_program(&owner.program) || programs.insert(owner.program) {
+            request
+                .accounts
+                .insert(format!("gpa_{index}"), owner_entry(owner));
+        }
+    }
+    if !desired.owners.is_empty() {
+        request.accounts.insert("gpa_closed".into(), closed_entry());
     }
     request.commitment = Some(match commitment.commitment {
         CommitmentLevel::Processed => geyser::CommitmentLevel::Processed as i32,
@@ -442,10 +451,31 @@ fn make_request(desired: &Desired, commitment: CommitmentConfig) -> geyser::Subs
     request
 }
 
+// Only Token queries send their filters. Other queries get every write of the program, so the
+// lane sees a cached account that stops matching.
 fn owner_entry(key: &GpaKey) -> geyser::SubscribeRequestFilterAccounts {
+    let filters = if is_token_program(&key.program) {
+        key.filters.iter().map(owner_filter).collect()
+    } else {
+        Vec::new()
+    };
     geyser::SubscribeRequestFilterAccounts {
         owner: vec![key.program.to_string()],
-        filters: key.filters.iter().map(owner_filter).collect(),
+        filters,
+        ..Default::default()
+    }
+}
+
+// Closed accounts: a close moves the account to the System program with 0 lamports.
+fn closed_entry() -> geyser::SubscribeRequestFilterAccounts {
+    let lamports = geyser::SubscribeRequestFilterAccountsFilterLamports {
+        cmp: Some(Cmp::Eq(0)),
+    };
+    geyser::SubscribeRequestFilterAccounts {
+        owner: vec![SYSTEM_PROGRAM.to_string()],
+        filters: vec![geyser::SubscribeRequestFilterAccountsFilter {
+            filter: Some(Filter::Lamports(lamports)),
+        }],
         ..Default::default()
     }
 }
@@ -1105,8 +1135,49 @@ pub(crate) mod tests {
         assert!(keys.iter().all(|key| accounts.contains(&key.to_string())));
     }
 
+    fn memcmp_key(program: Pubkey, offset: usize, bytes: Vec<u8>) -> GpaKey {
+        let filter = solana_rpc_client_api::filter::RpcFilterType::Memcmp(
+            solana_rpc_client_api::filter::Memcmp::new_raw_bytes(offset, bytes),
+        );
+        GpaKey::new(program, &[filter]).unwrap()
+    }
+
+    fn gpa_request(owners: impl IntoIterator<Item = GpaKey>) -> geyser::SubscribeRequest {
+        let desired = Desired {
+            owners: owners.into_iter().collect(),
+            ..Default::default()
+        };
+        make_request(&desired, CommitmentConfig::processed())
+    }
+
+    // The entries other than gpa_closed whose owner list is exactly `program`.
+    fn program_entries<'a>(
+        request: &'a geyser::SubscribeRequest,
+        program: &Pubkey,
+    ) -> Vec<&'a geyser::SubscribeRequestFilterAccounts> {
+        let owner = [program.to_string()];
+        request
+            .accounts
+            .iter()
+            .filter(|(name, entry)| *name != "gpa_closed" && entry.owner == owner)
+            .map(|(_, entry)| entry)
+            .collect()
+    }
+
+    fn assert_gpa_closed(request: &geyser::SubscribeRequest) {
+        use geyser::subscribe_request_filter_accounts_filter_lamports::Cmp;
+        let closed = &request.accounts["gpa_closed"];
+        assert!(closed.account.is_empty());
+        assert_eq!(closed.owner, ["11111111111111111111111111111111"]);
+        let lamports = geyser::SubscribeRequestFilterAccountsFilterLamports {
+            cmp: Some(Cmp::Eq(0)),
+        };
+        assert_eq!(closed.filters.len(), 1);
+        assert_eq!(closed.filters[0].filter, Some(Filter::Lamports(lamports)));
+    }
+
     #[test]
-    fn owner_queries_become_owner_entries_without_accounts() {
+    fn non_token_query_sends_its_owner_without_filters_and_gpa_closed() {
         let program = Pubkey::new_from_array([5; 32]);
         let filters = [
             solana_rpc_client_api::filter::RpcFilterType::DataSize(3),
@@ -1114,21 +1185,54 @@ pub(crate) mod tests {
                 solana_rpc_client_api::filter::Memcmp::new_base58_encoded(8, &[1, 2]),
             ),
         ];
-        let desired = Desired {
-            owners: BTreeSet::from([GpaKey::new(program, &filters).unwrap()]),
-            ..Default::default()
+        let request = gpa_request([GpaKey::new(program, &filters).unwrap()]);
+        assert_eq!(request.accounts.len(), 2);
+        let entries = program_entries(&request, &program);
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].account.is_empty());
+        assert!(entries[0].filters.is_empty());
+        assert_gpa_closed(&request);
+    }
+
+    #[test]
+    fn two_queries_on_one_program_share_one_entry() {
+        let program = Pubkey::new_from_array([5; 32]);
+        let request = gpa_request([
+            memcmp_key(program, 0, vec![7]),
+            memcmp_key(program, 0, vec![8]),
+        ]);
+        assert_eq!(program_entries(&request, &program).len(), 1);
+        assert_eq!(
+            request.accounts.len(),
+            2,
+            "one program entry and gpa_closed"
+        );
+        assert_gpa_closed(&request);
+    }
+
+    #[test]
+    fn token_query_keeps_its_filters() {
+        let token = Pubkey::from_str_const("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+        let request = gpa_request([memcmp_key(token, 32, vec![9; 32])]);
+        let entries = program_entries(&request, &token);
+        assert_eq!(entries.len(), 1);
+        let [filter] = entries[0].filters.as_slice() else {
+            panic!("want the one memcmp filter");
         };
-        let request = make_request(&desired, CommitmentConfig::processed());
-        assert_eq!(request.accounts.len(), 1);
-        let entry = &request.accounts["gpa_0"];
-        assert!(entry.account.is_empty());
-        assert_eq!(entry.owner, [program.to_string()]);
-        assert_eq!(entry.filters[0].filter, Some(Filter::Datasize(3)));
-        let Some(Filter::Memcmp(memcmp)) = &entry.filters[1].filter else {
+        let Some(Filter::Memcmp(memcmp)) = &filter.filter else {
             panic!("want a memcmp filter");
         };
-        assert_eq!(memcmp.offset, 8);
-        assert_eq!(memcmp.data, Some(Data::Bytes(vec![1, 2])));
+        assert_eq!(memcmp.offset, 32);
+        assert_eq!(memcmp.data, Some(Data::Bytes(vec![9; 32])));
+        assert_gpa_closed(&request);
+    }
+
+    #[test]
+    fn no_gpa_queries_sends_no_gpa_closed() {
+        let keys = HashSet::from([Pubkey::new_from_array([1; 32])]);
+        let request = make_request(&only(keys), CommitmentConfig::confirmed());
+        assert!(!request.accounts.contains_key("gpa_closed"));
+        assert_eq!(request.accounts.len(), 1);
     }
 
     #[test]

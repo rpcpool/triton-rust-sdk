@@ -136,6 +136,8 @@ struct GpaLane {
     replays: Option<transport::ReplayClient>,
     // The transport adds one per stream attempt that ended with an error.
     stream_errors: Arc<AtomicU64>,
+    // Live cached accounts that a stream write turned into a tombstone, once per query.
+    stream_tombstones: u64,
 }
 
 /// Starts the gPA lane for one commitment and its stream transport.
@@ -218,6 +220,7 @@ impl GpaLane {
             stats,
             replays: None,
             stream_errors: Arc::default(),
+            stream_tombstones: 0,
         }
     }
 
@@ -447,6 +450,7 @@ impl GpaLane {
             data_bytes: caches.map(Cache::data_bytes).sum(),
             queued_commands: 0,
             stream_errors: self.stream_errors.load(Ordering::Relaxed),
+            stream_tombstones: self.stream_tombstones,
         }
     }
 
@@ -467,16 +471,23 @@ impl GpaLane {
         let shared = Arc::new(update.account);
         for (key, entry) in &mut self.entries {
             let account = key.matches(&shared).then(|| shared.clone());
-            if account.is_none() && entry.accounts.get(&update.key).is_none() {
+            let was_live = entry
+                .accounts
+                .get(&update.key)
+                .map(|old| old.account.is_some());
+            if account.is_none() && was_live.is_none() {
                 continue;
             }
+            let gone = account.is_none() && was_live == Some(true);
             let cached = CachedAccount {
                 account,
                 slot: update.slot,
                 version: update.version,
                 stream: true,
             };
-            entry.accounts.write(update.key, cached);
+            if entry.accounts.write(update.key, cached) && gone {
+                self.stream_tombstones += 1;
+            }
         }
     }
 
@@ -791,6 +802,7 @@ mod tests {
             data_bytes,
             queued_commands: 0,
             stream_errors: 0,
+            stream_tombstones: 0,
         }
     }
 
@@ -822,7 +834,12 @@ mod tests {
         assert_eq!(lane.extras.live_len(), 1, "the Clock is cached as an extra");
         lane.publish_stats();
         // Both queries hold `shared`, so it counts twice. Tombstones and the Clock do not count.
-        assert_eq!(*published.borrow(), gpa_stats(2, 2, 4));
+        // The close of `closed` counts once per query that held it.
+        let tombstones = |stats| GpaStats {
+            stream_tombstones: 2,
+            ..stats
+        };
+        assert_eq!(*published.borrow(), tombstones(gpa_stats(2, 2, 4)));
 
         tokio::time::advance(lane.ttl() / 2).await;
         read(&mut lane, &second);
@@ -831,7 +848,7 @@ mod tests {
         lane.publish_stats();
         assert_eq!(
             *published.borrow(),
-            gpa_stats(1, 1, 2),
+            tombstones(gpa_stats(1, 1, 2)),
             "the expired query drops out"
         );
     }
@@ -1787,5 +1804,87 @@ mod tests {
             panic!("want a cache hit");
         };
         assert_eq!(accounts[0].1.lamports, 1, "slot 12 stays");
+    }
+
+    fn is_tombstone(lane: &GpaLane, key: &GpaKey, pubkey: &Pubkey) -> bool {
+        matches!(lane.entries[key].accounts.get(pubkey), Some(cached) if cached.account.is_none())
+    }
+
+    fn system_closed() -> Account {
+        Account {
+            lamports: 0,
+            owner: Pubkey::default(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn flipped_memcmp_byte_tombstones_a_cached_key() {
+        let cached = Pubkey::new_unique();
+        let (mut lane, key) = loaded_lane(cached);
+        lane.stream(update(cached, program_account(key.program, 8), 11));
+        assert!(is_tombstone(&lane, &key, &cached));
+        lane.stream(update(cached, system_closed(), 12));
+        assert_eq!(lane.stats().stream_tombstones, 1, "a tombstone counts once");
+    }
+
+    #[tokio::test]
+    async fn close_to_the_system_program_tombstones_a_cached_key() {
+        let cached = Pubkey::new_unique();
+        let (mut lane, key) = loaded_lane(cached);
+        lane.stream(update(cached, system_closed(), 11));
+        assert!(is_tombstone(&lane, &key, &cached));
+    }
+
+    #[tokio::test]
+    async fn zero_lamports_under_the_program_tombstones_a_cached_key() {
+        let cached = Pubkey::new_unique();
+        let (mut lane, key) = loaded_lane(cached);
+        let emptied = Account {
+            lamports: 0,
+            ..program_account(key.program, 7)
+        };
+        lane.stream(update(cached, emptied, 11));
+        assert!(is_tombstone(&lane, &key, &cached));
+    }
+
+    #[tokio::test]
+    async fn create_then_close_in_one_slot_leaves_a_tombstone() {
+        let (mut lane, key) = loaded_lane(Pubkey::new_unique());
+        let created = Pubkey::new_unique();
+        let mut create = update(created, program_account(key.program, 7), 11);
+        create.version = 1;
+        lane.stream(create);
+        let mut close = update(created, system_closed(), 11);
+        close.version = 2;
+        lane.stream(close);
+        assert!(is_tombstone(&lane, &key, &created));
+    }
+
+    #[tokio::test]
+    async fn non_matching_write_for_an_unknown_key_is_skipped() {
+        let (mut lane, key) = loaded_lane(Pubkey::new_unique());
+        let unknown = Pubkey::new_unique();
+        lane.stream(update(unknown, system_closed(), 11));
+        assert!(lane.entries[&key].accounts.get(&unknown).is_none());
+        assert_eq!(lane.stats().stream_tombstones, 0);
+    }
+
+    #[tokio::test]
+    async fn key_that_leaves_one_query_and_matches_another_moves_between_them() {
+        let cached = Pubkey::new_unique();
+        let (mut lane, first) = loaded_lane(cached);
+        let filter = solana_rpc_client_api::filter::RpcFilterType::Memcmp(
+            solana_rpc_client_api::filter::Memcmp::new_raw_bytes(0, vec![8]),
+        );
+        let second = GpaKey::new(first.program, &[filter]).unwrap();
+        read(&mut lane, &second);
+        load(&mut lane, &second, Vec::new(), 10);
+        lane.stream(update(cached, program_account(first.program, 8), 11));
+        assert!(is_tombstone(&lane, &first, &cached));
+        let GpaReply::Hit { accounts, .. } = read(&mut lane, &second) else {
+            panic!("want a cache hit");
+        };
+        assert_eq!(keys(&accounts), HashSet::from([cached]));
     }
 }

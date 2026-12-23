@@ -910,6 +910,7 @@ mod tests {
                 data_bytes: 500,
                 queued_commands: 1,
                 stream_errors: 7,
+                ..Default::default()
             }],
         };
         let text = render(|| record_cache(&stats));
