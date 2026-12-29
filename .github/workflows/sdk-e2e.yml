@@ -45,6 +45,9 @@ jobs:
       - name: Run local tests
         run: cargo test --locked --workspace --lib
 
+      - name: Run gpa-load tests
+        run: cargo test --locked -p gpa-load
+
       - name: Build examples
         run: cargo build --locked -p triton-sdk --examples
 

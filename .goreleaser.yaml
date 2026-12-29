@@ -1,0 +1,28 @@
+# Release config for the gpa-load binary. Tags are SemVer with build metadata, v<x.y.z>+gpa-load
+
+version: 2
+project_name: gpa-load
+
+builds:
+    - id: gpa-load
+      builder: rust
+      command: build
+      binary: gpa-load
+      targets:
+          - x86_64-unknown-linux-gnu
+      flags:
+          - --release
+          - --package=gpa-load
+          - --bin=gpa-load
+
+archives:
+    - id: gpa-load
+      name_template: gpa-load-linux-amd64
+      formats: [binary]
+      ids: [gpa-load]
+
+release:
+    disable: true
+
+changelog:
+    disable: true
